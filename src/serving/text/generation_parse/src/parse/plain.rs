@@ -217,7 +217,7 @@ pub fn parse(
                     text.try_reserve(part.len())?;
                     text.extend_from_slice(part);
                     if !part.is_empty() {
-                        append_spans(spans, &old_spans, offset_in(&full, part), part.len());
+                        append_spans(spans, &old_spans, offset_in(&full, part), part.len())?;
                     }
                     Ok(())
                 };
@@ -277,7 +277,7 @@ pub fn parse(
         );
         let mut spans = Vec::new();
         if !part.is_empty() {
-            append_spans(&mut spans, &parsed.spans, offset_in(&parsed.text, part), part.len());
+            append_spans(&mut spans, &parsed.spans, offset_in(&parsed.text, part), part.len())?;
         }
         let part = copy(part)?;
         parsed.text = part;
