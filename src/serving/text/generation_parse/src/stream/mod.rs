@@ -80,24 +80,20 @@ impl Stream {
         }
         self.done = true;
         self.filter.push(&[], true, &self.config, sink)?;
-        let generated = parse(
+        let mut generated = parse(
             self.filter.raw(),
             &self.config,
             enforce_required,
             false,
-            self.config.track_spans,
+            self.config.track_spans || self.filter.needs_tool_tail(&self.config),
             &mut self.quotes,
             host,
         )?;
         self.tools.finish(&generated.calls, interrupted, sink)?;
-        self.filter.finish(
-            generated.hide_tool_markup,
-            &generated.text,
-            &generated.reasoning,
-            &generated.spans,
-            &self.config,
-            sink,
-        )?;
+        self.filter.finish(&generated, &self.config, sink)?;
+        if !self.config.track_spans {
+            generated.spans.clear();
+        }
         emit_final(&generated, sink)
     }
 }

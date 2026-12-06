@@ -8,7 +8,7 @@ use crate::config::{Config, Error, Initial, Mode};
 use crate::events::{Event, Sink, Span};
 use crate::framing::{content_before, hold};
 use crate::markers::{earliest, held_prefix, is_prefix, reasoning_tool};
-use crate::parse::append_spans;
+use crate::parse::{Parsed, append_spans};
 use crate::quote::QuoteTracker;
 use crate::reasoning::after_separator;
 use crate::text::{NPOS, find, is_space, offset_in, trim};
@@ -23,8 +23,7 @@ enum State {
 /// The bytes streamed so far, for the final tail.
 #[derive(Debug, Default)]
 struct Emitted {
-    reasoning: Vec<u8>,
-    content: usize,
+    reasoning: usize,
 }
 
 impl Emitted {
@@ -35,9 +34,6 @@ impl Emitted {
         reasoning: bool,
         spans: &[Span],
     ) -> Result<(), Error> {
-        if reasoning {
-            self.reasoning.try_reserve(piece.len())?;
-        }
         let event = if reasoning {
             Event::ReasoningDelta { text: piece, spans }
         } else {
@@ -47,9 +43,7 @@ impl Emitted {
             return Err(Error::Stopped);
         }
         if reasoning {
-            self.reasoning.extend_from_slice(piece);
-        } else {
-            self.content += piece.len();
+            self.reasoning += piece.len();
         }
         Ok(())
     }
@@ -75,6 +69,10 @@ fn append(buffer: &mut Vec<u8>, bytes: &[u8]) -> Result<(), Error> {
     buffer.try_reserve(bytes.len())?;
     buffer.extend_from_slice(bytes);
     Ok(())
+}
+
+fn bytes_before(spans: &[Span], offset: usize) -> usize {
+    spans.iter().map(|span| offset.saturating_sub(span.begin).min(span.size)).sum()
 }
 
 #[derive(Debug)]
@@ -137,6 +135,12 @@ impl Filter {
 
     pub fn in_tools(&self) -> bool {
         self.tool_mode
+    }
+
+    pub fn needs_tool_tail(&self, config: &Config) -> bool {
+        self.tool_mode
+            && self.state != State::Thinking
+            && (self.tool_only || config.reasoning.repeats)
     }
 
     /// `pending` always holds a suffix of what the model generated, so the
@@ -493,24 +497,24 @@ impl Filter {
         Ok(false)
     }
 
-    /// Streams the tail the final parse decided: `content`, `reasoning` and
-    /// `spans` are its result.
+    /// Streams the remaining text selected by the final parse.
     pub fn finish(
         &mut self,
-        hide_tool_markup: bool,
-        content: &[u8],
-        reasoning: &[u8],
-        content_spans: &[Span],
+        parsed: &Parsed,
         config: &Config,
         sink: &mut dyn Sink,
     ) -> Result<(), Error> {
+        let content = &parsed.text;
+        let reasoning = &parsed.reasoning;
         let emit_content = |emitted: &mut Emitted, sink: &mut dyn Sink, offset: usize| {
             let mut spans = Vec::new();
-            append_spans(&mut spans, content_spans, offset, content.len() - offset);
+            if config.track_spans {
+                append_spans(&mut spans, &parsed.spans, offset, content.len() - offset)?;
+            }
             emitted.mapped(sink, &content[offset..], false, &spans)
         };
         if self.tool_mode && self.state == State::Thinking {
-            let tail = &reasoning[self.emitted.reasoning.len().min(reasoning.len())..];
+            let tail = &reasoning[self.emitted.reasoning.min(reasoning.len())..];
             if !tail.is_empty() {
                 self.emitted.emit(sink, tail, true, None)?;
             }
@@ -519,31 +523,23 @@ impl Filter {
             }
             return Ok(());
         }
-        if self.tool_mode && hide_tool_markup && (self.tool_only || config.reasoning.repeats) {
-            if config.reasoning.repeats {
-                // The final parse trims each thought, so what streamed may
-                // not prefix its reasoning; then stream the thoughts after
-                // the first call, when the final reasoning ends with them.
-                let tail = if reasoning.starts_with(&self.emitted.reasoning) {
-                    reasoning[self.emitted.reasoning.len()..].to_vec()
-                } else {
-                    let later = thoughts(&self.hidden, config)?;
-                    if reasoning.ends_with(&later) { later } else { Vec::new() }
-                };
-                if !tail.is_empty() {
-                    self.emitted.emit(sink, &tail, true, None)?;
-                }
+        if parsed.hide_tool_markup && self.needs_tool_tail(config) {
+            // The final parse can preserve whitespace the stream skipped.
+            // Use the decoded source of both tails to find the held bytes.
+            let held_from = self.raw.len() - self.hidden.len();
+            let spans = &parsed.later_reasoning_spans;
+            let later_bytes = spans.iter().map(|span| span.size).sum::<usize>();
+            let remaining = later_bytes - bytes_before(spans, held_from);
+            if remaining != 0 {
+                self.emitted.emit(sink, &reasoning[reasoning.len() - remaining..], true, None)?;
             }
-            // The prefix was streamed before the first call. Preserve prose
-            // between or after complete calls without exposing their markup
-            // or partial calls.
-            let offset = self.emitted.content.min(content.len());
+            let offset = bytes_before(&parsed.spans, held_from);
             if offset < content.len() {
                 emit_content(&mut self.emitted, sink, offset)?;
             }
             return Ok(());
         }
-        if self.raw_content && !self.structured_started && hide_tool_markup {
+        if self.raw_content && !self.structured_started && parsed.hide_tool_markup {
             self.pending.clear();
             return Ok(());
         }
@@ -575,36 +571,10 @@ impl Filter {
             }
             return Ok(());
         }
-        if !hide_tool_markup && !self.hidden.is_empty() {
+        if !parsed.hide_tool_markup && !self.hidden.is_empty() {
             let offset = self.raw.len() - self.hidden.len();
             return self.emitted.emit(sink, &self.hidden, false, Some(offset));
         }
         Ok(())
-    }
-}
-
-/// The thoughts `text` opens, each trimmed, as the final parse collects them.
-fn thoughts(text: &[u8], config: &Config) -> Result<Vec<u8>, Error> {
-    let open = &config.reasoning.open;
-    let close = &config.reasoning.close;
-    let mut out = Vec::new();
-    if open.is_empty() {
-        return Ok(out);
-    }
-    let mut at = 0;
-    loop {
-        let opener = find(text, open, at);
-        if opener == NPOS {
-            return Ok(out);
-        }
-        let begin = opener + open.len();
-        let end = find(text, close, begin);
-        let thought = trim(&text[begin..if end == NPOS { text.len() } else { end }]);
-        out.try_reserve(thought.len())?;
-        out.extend_from_slice(thought);
-        if end == NPOS {
-            return Ok(out);
-        }
-        at = end + close.len();
     }
 }
