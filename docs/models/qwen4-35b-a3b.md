@@ -51,9 +51,9 @@ the model checks every drafted token, so greedy output matches AR with both.
 
 As of December 4, 2026, Q4, `gufo bench -p 2048 -n 128`. Both heads cost the
 same per draft (Gufo converts Q4's Q5_K head, and Q8's BF16 experts and HC
-mixers, to Q8_0 at load); the model keeps the built-in head's drafts more
-often. The separate file serves tools that cannot read the head from the
-weights.
+mixers, to Q8_0 at load). The built-in head's drafts are kept more often.
+Bartowski's Q6_K GGUF also supports built-in MTP. Use the separate file for
+tools that need a dedicated MTP head.
 
 ## DFlash2
 
@@ -88,9 +88,6 @@ aggregate decode in tok/s, MTP from the built-in head:
 DFlash2 gains most on code, JSON and math and least on open-ended prose; at
 56K tokens of context, Q4 code answers decode 42 % faster and summaries 10 %
 ([benchmarks](../internal/models/qwen4-35b-a3b/BENCHMARKS.md#dflash2-against-mtp-users-and-depth)).
-
-Gufo also reads the built-in MTP head in Bartowski's Q6_K GGUF, which uses
-Q4_0 for some MTP weights.
 
 ## Decoding and thinking
 
