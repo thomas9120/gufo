@@ -2,7 +2,7 @@
   "schema": 1,
   "name": "deepseek41flash",
   "version": "0.7.0",
-  "api_version": ">= 0.3.43",
+  "api_version": ">= 0.4.0",
   "entry": "deepseek41flash_register",
   "registration_target": "gufo_deepseek41flash",
   "depends": [],
