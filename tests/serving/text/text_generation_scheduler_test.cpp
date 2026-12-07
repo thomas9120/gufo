@@ -4566,6 +4566,46 @@ void TestSharedStateContinuesOverHalfCapFrontier() {
          "ledger returns to zero after over-half-cap continuation test");
 }
 
+void TestCancelledStateWaiterReleasesItsTicket() {
+  constexpr std::size_t kPage = gufo::mem::kPageBytes;
+  auto control = std::make_shared<FakeControl>();
+  control->max_context = 16384;
+  control->shared_full_sessions = 1;
+  control->snapshots = true;
+  auto scheduler = MakeScheduler(control, 2, /*ram_cache_bytes=*/0);
+
+  auto prompt = LabeledPrompt(40, 10000);
+  const auto first = scheduler->Submit(prompt, 1, 0.0F).Wait();
+  Expect(first.tokens.size() == 1, "the first turn leaves a live frontier");
+  prompt.push_back(first.tokens.front());
+  prompt.resize(12000, 8);
+  const auto before = scheduler->SharedStateSnapshot();
+  Expect(before && before->charged_bytes == 10 * kPage &&
+             before->reclaimable_bytes == 10 * kPage,
+         "the idle frontier has ten reclaimable pages");
+
+  gufo::mem::StateReservation competing_charge(6 * kPage);
+  Expect(competing_charge.ok(), "a competing claim fills the remaining cap");
+  bool waiting = false;
+  auto cancelled = scheduler->Submit(std::move(prompt), 1, 0.0F, [&] {
+    if (!waiting) {
+      // Make room once admission has parked the request. The retry can add
+      // two pages only by reserving its existing frontier as well.
+      waiting = scheduler->SharedStateSnapshot()->waits > 0;
+      if (waiting)
+        competing_charge.Release();
+      return false;
+    }
+    return gufo::mem::StateLedger::Process().ChargedBytes() == 12 * kPage;
+  });
+  Expect(cancelled.Wait().cancelled && waiting,
+         "the waiter cancels after it gets its incremental reservation");
+  const auto after = scheduler->SharedStateSnapshot();
+  Expect(after && after->charged_bytes == before->charged_bytes &&
+             after->reclaimable_bytes == before->reclaimable_bytes,
+         "completion releases both the reservation and pin with a live handle");
+}
+
 // 1,000-step randomized property check across 4 sessions sharing 1.5x full
 // context (24 pages over 16,384-token sessions): mixes over-half-cap multi-turn
 // continuations, branches, cold prompts, cache_prompt=false requests, and
@@ -4955,6 +4995,7 @@ int main() {
   TestMaximumPendingLimitsAdmitWithAFreeSession();
   TestSharedStateWaitsInOrder();
   TestSharedStateContinuesOverHalfCapFrontier();
+  TestCancelledStateWaiterReleasesItsTicket();
   TestSharedStateRandomizedProperty();
   TestSharedStatePausesThenPreempts();
   TestRestoreCopiesRunBesideDecoders();

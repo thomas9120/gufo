@@ -283,6 +283,7 @@ void ReleaseBufferedOutputLocked(
 void PublishTerminal(const std::shared_ptr<ScheduledRequest>& request,
                      std::exception_ptr failure = {},
                      bool discard_pending_output = false) noexcept {
+  request->state_ticket.reset();
   {
     const std::lock_guard<std::mutex> lock(request->output_mutex);
     if (discard_pending_output) {
