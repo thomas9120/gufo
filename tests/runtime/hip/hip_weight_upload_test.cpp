@@ -130,6 +130,24 @@ int main() {
     slice(static_cast<std::uint32_t>(i % 2), i * 4093 + 7, i * 71 + 1);
   }
   Device device(expected.size());
+  // A loader can fail after queuing a copy. The destination outlives the
+  // uploader, whose destructor must join the workers during unwinding.
+  struct LoadInterrupted {};
+  try {
+    std::string error;
+    auto upload = WeightUpload::Create(regions, &error);
+    Require(upload != nullptr, error);
+    Require(upload->Copy(0, 0, 4096, device.data, &error), error);
+    throw LoadInterrupted{};
+  } catch (const LoadInterrupted&) {
+    std::array<std::uint8_t, 4096> uploaded{};
+    Require(hipMemcpy(uploaded.data(), device.data, uploaded.size(),
+                      hipMemcpyDeviceToHost) == hipSuccess,
+            "download bytes after unwinding");
+    Require(std::equal(uploaded.begin(), uploaded.end(), source[0].begin()),
+            "uploader drains queued copies during unwinding");
+  }
+
   Require(hipMemset(device.data, 0xa5, expected.size()) == hipSuccess,
           "initialize guards");
   // The uploads run on non-blocking streams, which do not wait for the null

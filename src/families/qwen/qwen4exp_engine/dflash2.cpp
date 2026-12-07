@@ -53,7 +53,6 @@ struct Mat {
 
 struct Dflash2::Impl {
   std::unique_ptr<GgufReader> reader;
-  std::unique_ptr<::gufo::hip::WeightUpload> upload;
   Target target{};
   d2::Shape sh{};  // the drafter's widths (a d2::kShapes entry)
   std::vector<void*> allocs;
@@ -99,10 +98,6 @@ struct Dflash2::Impl {
     return static_cast<T*>(p);
   }
   ~Impl() {
-    if (upload) {
-      std::string ignored;
-      (void)upload->Finish(&ignored);
-    }
     for (void* p : allocs)
       (void)hipFree(p);
     if (h_in)
@@ -300,14 +295,16 @@ std::unique_ptr<Dflash2> Dflash2::Open(const std::string& path,
           (void)hipFree(p);
       }
     } staging_free{staging};
+    // Workers must join before staging or the model allocations are freed.
+    std::unique_ptr<::gufo::hip::WeightUpload> weight_upload;
     auto copy = [&](const void* src, std::size_t bytes, void* dst) {
       std::string e;
-      if (!D.upload)
-        D.upload = ::gufo::hip::WeightUpload::Create(
+      if (!weight_upload)
+        weight_upload = ::gufo::hip::WeightUpload::Create(
             ckpt ? std::span<const core::GgufMappedRegion>(regions)
                  : D.reader->GetMappedRegions(),
             &e);
-      if (!D.upload || !D.upload->CopyMapped(src, bytes, dst, &e))
+      if (!weight_upload || !weight_upload->CopyMapped(src, bytes, dst, &e))
         throw std::runtime_error("weight upload: " + e);
     };
     auto upload = [&](const GgufTensorInfo& t) -> const void* {
@@ -395,10 +392,10 @@ std::unique_ptr<Dflash2> Dflash2::Open(const std::string& path,
       Y.aconv = mat(b + "attn_conv_proj.weight", sh.conv_coef(), E);
       Y.fconv = mat(b + "ffn_conv_proj.weight", sh.conv_coef(), E);
     }
-    if (D.upload) {
+    if (weight_upload) {
       std::string e;
-      const bool ok = D.upload->Finish(&e);
-      D.upload.reset();
+      const bool ok = weight_upload->Finish(&e);
+      weight_upload.reset();
       if (!ok)
         throw std::runtime_error("weight upload: " + e);
     }
