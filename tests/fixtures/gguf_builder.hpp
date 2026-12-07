@@ -103,7 +103,8 @@ public:
     tensors_to_write_.push_back({std::string(name), dims, type, offset});
   }
 
-  std::vector<std::uint8_t> Build(std::size_t payload_bytes = 1024) {
+  // Header and alignment padding for fixtures that supply their own payload.
+  std::vector<std::uint8_t> BuildHeader() {
     // Patch metadata count
     std::memcpy(buffer_.data() + metadata_count_pos_, &metadata_count_,
                 sizeof(metadata_count_));
@@ -128,7 +129,11 @@ public:
     if (rem != 0) {
       buffer_.resize(buffer_.size() + (32 - rem), 0);
     }
+    return buffer_;
+  }
 
+  std::vector<std::uint8_t> Build(std::size_t payload_bytes = 1024) {
+    auto bytes = BuildHeader();
     // Fixtures carry the complete declared payload, just like real files.
     for (const auto& tensor : tensors_to_write_) {
       std::size_t elements = 1;
@@ -140,8 +145,8 @@ public:
                        gufo::core::EncodedSizeBytes(tensor.type, elements));
     }
     // Append payload dummy data
-    buffer_.resize(buffer_.size() + payload_bytes, 0xAB);
-    return buffer_;
+    bytes.resize(bytes.size() + payload_bytes, 0xAB);
+    return bytes;
   }
 
 private:
@@ -174,7 +179,6 @@ private:
   std::uint64_t metadata_count_{0};
   std::vector<TensorRecord> tensors_to_write_;
 };
-
 
 }  // namespace gufo::test_fixture
 
