@@ -21,18 +21,11 @@ pub struct Parsed {
     pub hide_tool_markup: bool,
     /// Where `text` came from, when tracked.
     pub spans: Vec<Span>,
-    /// Source spans for the reasoning appended after the initial reasoning.
-    pub later_reasoning_spans: Vec<Span>,
 }
 
 /// Appends the part of `source` that covers `[offset, offset + size)` of the
 /// text it maps.
-pub fn append_spans(
-    output: &mut Vec<Span>,
-    source: &[Span],
-    mut offset: usize,
-    mut size: usize,
-) -> Result<(), Error> {
+pub fn append_spans(output: &mut Vec<Span>, source: &[Span], mut offset: usize, mut size: usize) {
     for span in source {
         if offset >= span.size {
             offset -= span.size;
@@ -40,7 +33,6 @@ pub fn append_spans(
         }
         let count = size.min(span.size - offset);
         if count > 0 {
-            output.try_reserve(1)?;
             output.push(Span { begin: span.begin + offset, size: count });
         }
         size -= count;
@@ -49,7 +41,6 @@ pub fn append_spans(
         }
         offset = 0;
     }
-    Ok(())
 }
 
 /// Sets the content to `text`, a part of `source`.
@@ -152,31 +143,23 @@ fn later_thoughts(parsed: &mut Parsed, config: &Config) -> Result<(), Error> {
     let mut content = Vec::new();
     content.try_reserve(text.len())?;
     let mut content_spans = Vec::new();
-    let mut keep = |from: usize, to: usize| -> Result<(), Error> {
+    let mut keep = |from: usize, to: usize| {
         content.extend_from_slice(&text[from..to]);
-        append_spans(&mut content_spans, &spans, from, to - from)
+        append_spans(&mut content_spans, &spans, from, to - from);
     };
     let mut at = 0;
     loop {
         let opener = find(&text, open, at);
         if opener == NPOS {
-            keep(at, text.len())?;
+            keep(at, text.len());
             break;
         }
-        keep(at, opener)?;
+        keep(at, opener);
         let begin = opener + open.len();
         let end = find(&text, close, begin);
         let thought = trim(&text[begin..if end == NPOS { text.len() } else { end }]);
         parsed.reasoning.try_reserve(thought.len())?;
         parsed.reasoning.extend_from_slice(thought);
-        if !thought.is_empty() {
-            append_spans(
-                &mut parsed.later_reasoning_spans,
-                &spans,
-                offset_in(&text, thought),
-                thought.len(),
-            )?;
-        }
         if end == NPOS {
             break;
         }
