@@ -27,7 +27,9 @@
 #include "src/formats/json/cpp/json.hpp"
 #include "src/platform/os/env.hpp"
 #include "src/platform/os/os_info.hpp"
+#include "src/runtime/mem/ledger.hpp"
 #include "tests/runtime/cache/fake_adapter.hpp"
+#include "tests/runtime/constraint/typed_tagged_syntax.hpp"
 #include "tests/serving/text/fake_cache_resources.hpp"
 #include "tests/support/temporary_directory.hpp"
 
@@ -725,6 +727,47 @@ void TestMeminfoByteRange() {
 /// The host reserve and free CMA pages overlap (#1198): the OS keeps its
 /// reserve in pages pins cannot take, so the ceiling subtracts the larger of
 /// the two, never their sum, and still never counts CMA pages as pinnable.
+/// --cache-ram-reserve-bytes replaces the 4 GiB reserve, and the automatic
+/// budget becomes everything above it instead of half.
+void TestConfiguredHostReserve() {
+  using gufo::ext::HostMemorySample;
+  using gufo::ext::HostReserveShortfallBytes;
+  using gufo::ext::SnapshotBudgetBytes;
+  using gufo::ext::SnapshotCeilingBytes;
+  constexpr std::uint64_t gib = std::uint64_t{1} << 30;
+  const HostMemorySample host{.available = 100 * gib};
+  const auto default_floor = gufo::mem::HostFreeFloorBytes();
+  Expect(!gufo::mem::HostReserveConfigured() &&
+             gufo::mem::HostReserveBytes() == 4 * gib,
+         "the reserve defaults to 4 GiB");
+  Expect(SnapshotBudgetBytes(host) == 50 * gib,
+         "without a reserve the automatic budget is half");
+
+  gufo::mem::SetHostReserveBytes(16 * gib);
+  Expect(gufo::mem::HostReserveConfigured() &&
+             gufo::mem::HostReserveBytes() == 16 * gib,
+         "the configured reserve applies");
+  Expect(SnapshotCeilingBytes(host) == 84 * gib &&
+             SnapshotBudgetBytes(host) == 84 * gib,
+         "a configured reserve leaves the rest to the cache");
+  Expect(HostReserveShortfallBytes(HostMemorySample{.available = 10 * gib}) ==
+             6 * gib,
+         "pressure is measured against the configured reserve");
+  Expect(gufo::mem::HostFreeFloorBytes() == default_floor + 12 * gib,
+         "a larger reserve raises the growth floor");
+
+  gufo::mem::SetHostReserveBytes(1 * gib);
+  Expect(SnapshotBudgetBytes(host) == 99 * gib,
+         "a small reserve gives the cache nearly all available RAM");
+  Expect(gufo::mem::HostFreeFloorBytes() == default_floor,
+         "a smaller reserve keeps the free-page floor");
+
+  gufo::mem::SetHostReserveBytes(std::nullopt);
+  Expect(!gufo::mem::HostReserveConfigured() &&
+             SnapshotBudgetBytes(host) == 50 * gib,
+         "clearing the reserve restores the default");
+}
+
 void TestSnapshotCeilingOverlapsCmaWithReserve() {
   using gufo::ext::HostMemorySample;
   using gufo::ext::MeminfoSample;
@@ -989,10 +1032,16 @@ void TestServerInstructionsAreFraming() {
   using namespace gufo::tokenization;
   class ConstraintRunner final : public FakeRunner {
   public:
-    explicit ConstraintRunner(gufo::sampling::JsonConstraint::ToolFormat format)
-        : FakeRunner(std::make_shared<FakeStats>()), format_(format) {}
+    explicit ConstraintRunner(gufo::sampling::JsonConstraint::ToolFormat format,
+                              std::string dialect = {})
+        : FakeRunner(std::make_shared<FakeStats>()),
+          format_(format),
+          dialect_(std::move(dialect)) {}
     gufo::sampling::JsonConstraint::ToolFormat ToolFormat() const override {
       return format_;
+    }
+    std::string ToolDialectId() const override {
+      return dialect_.empty() ? FakeRunner::ToolDialectId() : dialect_;
     }
     std::shared_ptr<const gufo::sampling::ConstraintVocabulary>
     BuildConstraintVocabulary() const override {
@@ -1005,6 +1054,7 @@ void TestServerInstructionsAreFraming() {
 
   private:
     gufo::sampling::JsonConstraint::ToolFormat format_;
+    std::string dialect_;
   };
   // Only runners without a native call syntax use the JSON envelope and its
   // instruction; a native runner never switches syntax for a schema (#383).
@@ -1012,10 +1062,27 @@ void TestServerInstructionsAreFraming() {
       gufo::sampling::JsonConstraint::ToolFormat::kJson);
   const ConstraintRunner native_runner(
       gufo::sampling::JsonConstraint::ToolFormat::kQwen);
-  for (const auto format :
-       {gufo::sampling::JsonConstraint::ToolFormat::kQwen,
-        gufo::sampling::JsonConstraint::ToolFormat::kDeepSeek}) {
-    const ConstraintRunner plain_runner(format);
+  // The typed-tagged block shape reaches runners as a provider dialect, which
+  // reports no built-in format.
+  gufo::ext::RegisterToolDialect({
+      .markers = {"<｜DSML｜tool_calls>"},
+      .scan_tool_calls = [](std::string_view, std::span<const std::string_view>,
+                            std::vector<gufo::ext::ScannedToolCall>*,
+                            std::vector<std::pair<std::size_t, std::size_t>>*,
+                            bool) {},
+      .id = "typed-tagged-block",
+      .syntax = gufo::sampling::test::TypedTaggedBlockSyntax(),
+  });
+  for (const std::string dialect : {"qwen", "typed-tagged-block"}) {
+    const bool qwen = dialect == "qwen";
+    const auto format =
+        qwen ? std::optional(gufo::sampling::JsonConstraint::ToolFormat::kQwen)
+             : std::nullopt;
+    const ConstraintRunner plain_runner(
+        format.value_or(gufo::sampling::JsonConstraint::ToolFormat::kJson),
+        qwen ? std::string() : dialect);
+    Expect(plain_runner.ToolDialectId() == dialect,
+           "the runner publishes its dialect identity");
     for (const bool json : {false, true}) {
       ChatRequest request;
       if (json)
@@ -1025,9 +1092,11 @@ void TestServerInstructionsAreFraming() {
             false);
       gufo::sampling::SamplingConfig sampling;
       std::optional<gufo::sampling::JsonConstraint::ToolFormat> observed;
+      std::string observed_dialect;
       const auto constrained = gufo::server::ConstrainChatRequest(
-          request, plain_runner, &sampling, &observed);
-      Expect(observed == format && constrained.has_value() == json,
+          request, plain_runner, &sampling, &observed, &observed_dialect);
+      Expect(observed == format && observed_dialect == dialect &&
+                 constrained.has_value() == json,
              "plain and JSON answers retain the native output dialect");
     }
   }
@@ -1645,6 +1714,7 @@ int main() {
   TestMeminfoAvailableExcludesFreeCma();
   TestMeminfoByteRange();
   TestSnapshotCeilingOverlapsCmaWithReserve();
+  TestConfiguredHostReserve();
   TestCgroupAvailableCountsReclaimableCache();
   std::cout << "All text model runner tests passed\n";
   return 0;

@@ -3,6 +3,8 @@
 #include <charconv>
 #include <cstdlib>
 #include <filesystem>
+#include <limits>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -24,6 +26,22 @@ std::span<const GufoCliServePair> Pairs(const GufoCliServePair* items,
   return {items, count};
 }
 
+// Keep whole integers on the existing port validation path, even if they
+// exceed the representation of ServeServerConfig::port.
+std::optional<int> EnvPortValue(std::string_view text) {
+  int port = 0;
+  const auto [end, error] =
+      std::from_chars(text.data(), text.data() + text.size(), port);
+  if (end != text.data() + text.size())
+    return std::nullopt;
+  if (error == std::errc::result_out_of_range)
+    return text.front() == '-' ? std::numeric_limits<int>::min()
+                               : std::numeric_limits<int>::max();
+  if (error != std::errc{})
+    return std::nullopt;
+  return port;
+}
+
 server::ServeServerConfig ServerOf(const GufoCliServeServer& options) {
   server::ServeServerConfig config;
   if (options.host.set) {
@@ -36,13 +54,8 @@ server::ServeServerConfig ServerOf(const GufoCliServeServer& options) {
     config.port = static_cast<int>(options.port.value);
   } else if (const char* env_port = std::getenv("PORT");
              env_port != nullptr && *env_port != '\0') {
-    const std::string_view sv(env_port);
-    int parsed_port = 0;
-    auto [ptr, ec] =
-        std::from_chars(sv.data(), sv.data() + sv.size(), parsed_port);
-    if (ec == std::errc{} && ptr == sv.data() + sv.size()) {
-      config.port = parsed_port;
-    }
+    if (const auto applied_port = EnvPortValue(env_port))
+      config.port = *applied_port;
   }
   Set(options.session_count, &config.session_count);
   Set(options.max_connections, &config.max_connections);
@@ -93,6 +106,8 @@ server::TextServeConfig TextOf(const GufoCliServeLlm& options) {
       text.cache_ram = *cache_ram;
   }
   text.cache_disk_directory = PathOf(options.cache_disk_directory);
+  if (options.cache_ram_reserve_bytes.set)
+    text.cache_ram_reserve_bytes = options.cache_ram_reserve_bytes.value;
   Set(options.cache_disk_bytes, &text.cache_disk_bytes);
   Set(options.cache_disk_staging_bytes, &text.cache_disk_staging_bytes);
   text.log_progress = options.log_progress;

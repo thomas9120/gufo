@@ -1,5 +1,6 @@
 #include "src/families/qwen/qwen4exp_engine/rocm/kernels.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/kernels_common.hip.hpp"
+#include "src/families/qwen/qwen4exp_engine/rocm/kernels_routed_q8.hip.hpp"
 
 // qwen4exp kernels: the dense, routed and small projections (W8A8, F16, BF16)
 // and their tile plans. They follow the layouts and operator formulas in
@@ -56,15 +57,13 @@ __device__ __forceinline__ float HcScaledSilu(float value) {
 }
 
 /// Tile order of the wide prefill GEMMs (grid.x token tiles, grid.y row
-/// tiles): token tiles go in groups of kRasterTokens rows, and each group
-/// sweeps every row tile in launch order before the next group starts. A
-/// group's activations stay in the caches while the weights stream past, as
-/// in a 4,096-row pass; one sweep over 16K rows re-read them from memory
-/// for every row tile. Grids up to one group keep their order. Only the
-/// block-to-tile assignment changes, so every output tile is computed by the
-/// same code from the same operands.
-constexpr unsigned kRasterTokens = 4096;
-
+/// tiles): token tiles go in groups, and each group sweeps every row tile in
+/// launch order before the next group starts, so a group's activations stay
+/// in the caches while the weights stream past. A smaller group keeps them
+/// cached more surely but streams the weights once more per group, so the
+/// group size follows the weight bytes (RasterGroupTokens). Grids up to one
+/// group keep their order. Only the block-to-tile assignment changes, so
+/// every output tile is computed by the same code from the same operands.
 struct RasterTile {
   unsigned token_tile;  // absolute token tile
   unsigned group_tile;  // token tile within its group
@@ -72,14 +71,32 @@ struct RasterTile {
   unsigned group_width;  // token tiles in this group
 };
 
+/// Token rows per raster group for an m x k weight matrix stored in
+/// `block_bytes` per 32 values (34 for Q8_0, 64 for F16/BF16). Measured on
+/// gfx1151 (dense GEMM bench, 4,096 and 14,208 tokens): matrices up to
+/// 8 MiB (router, recurrent gates, indexer, shared-expert and HC
+/// projections) are fastest with 256-token groups, larger ones (attention,
+/// GDN input and output projections) with 1,024; a single 4,096-token group
+/// was up to a third slower on the small matrices. The larger matrices keep
+/// one group below 4,096 tokens: 1,024-token groups slowed Qwen4 prefill by
+/// up to 2 % at 1,536 to 3,072 tokens.
+__device__ __forceinline__ unsigned RasterGroupTokens(std::size_t batch,
+                                                      std::size_t m,
+                                                      std::size_t k,
+                                                      unsigned block_bytes) {
+  if (m * (k / 32) * block_bytes <= (std::size_t{8} << 20))
+    return 256U;
+  return batch >= 4096 ? 1024U : 4096U;
+}
+
 template<int BN>
-__device__ __forceinline__ RasterTile GroupedRasterTile() {
-  constexpr unsigned kGroupTiles = kRasterTokens / BN;
-  const unsigned per_group = kGroupTiles * gridDim.y;
+__device__ __forceinline__ RasterTile GroupedRasterTile(unsigned group_tokens) {
+  const unsigned group_tiles = max(1U, group_tokens / BN);
+  const unsigned per_group = group_tiles * gridDim.y;
   const unsigned linear = (blockIdx.y * gridDim.x) + blockIdx.x;
   const unsigned group = linear / per_group;
-  const unsigned first = group * kGroupTiles;
-  const unsigned width = min(kGroupTiles, gridDim.x - first);
+  const unsigned first = group * group_tiles;
+  const unsigned width = min(group_tiles, gridDim.x - first);
   const unsigned rem = linear - (group * per_group);
   return {first + (rem % width), rem % width, rem / width, width};
 }
@@ -135,7 +152,8 @@ __launch_bounds__(256) __global__ void W8A8BlockedWmmaGEMMKernel(
 
   // kRowsFastest launches keep their (row blocks, token blocks) grid; the
   // others take the grouped raster order.
-  const RasterTile tile = GroupedRasterTile<BN>();
+  const RasterTile tile =
+      GroupedRasterTile<BN>(RasterGroupTokens(batch, m, k, 34));
   const std::size_t r_block =
       static_cast<std::size_t>(kRowsFastest ? blockIdx.x : tile.row_tile) * BM;
   const std::size_t t_block =
@@ -369,38 +387,6 @@ __launch_bounds__(256) __global__ void W8A8BlockedWmmaGEMMKernel(
 // output row or -1 for padding.
 constexpr std::size_t kRoutedTileTokens = 16;
 
-// Routed F16 WMMA expert GEMM. The int8 kernel above pays a float epilogue
-// and an activation-sum correction every K block because the per-32 scales
-// of both operands sit outside the integer dot product; here the weights are
-// dequantized to F16 right after the LDS read (each wave decodes only its own
-// sixteen rows) and the activations are F16 rows, so the matrix core
-// accumulates the whole K extent in F32 with no per-block work. The codes
-// stay packed in LDS (4 bits for Q4_K, 4 + 1 for Q5_1), which keeps a
-// two-K-block stage at 11-12 KB and five blocks resident per WGP.
-//
-// A code becomes a half through a byte permute into the mantissa of 1024.0
-// (0x6400 | q = 1024 + q exactly for q < 32, the half's unit being 1 there),
-// a packed subtract of 1024 (exact), then one packed FMA:
-//
-//     w = q * scale + bias
-//
-// with (scale, bias) = (d * sc, -dmin * mn) for Q4_K and (d, m) for Q5_1,
-// staged per (row, K block) as a half2.
-//
-// grid (m / BM, tiles): `tiles[y]` packs the expert in the low 16 bits and
-// the token macro tile index in the high 16, so no block is launched for an
-// empty tile; the row blocks of one tile are consecutive in dispatch order so
-// they share the tile's gathered activations through L2. Block (x, y)
-// computes rows x*BM.. of the expert against its
-// compact rows [pad_bounds[e] + j*BN, +BN) and scatters them to
-// out[rows_out[c]][row] (F32, or F16 with the SwiGLU applied when `out_half`
-// is given: the up projection then writes the down projection's input).
-constexpr std::uint32_t kHalfMagic = 0x64646464U;  // 1024.0 high bytes
-
-/// block_q5_K: the Q4_K header, 32 high-bit bytes (bit s of byte j is the
-/// fifth bit of element j of K block s), then the Q4_K nibble layout.
-constexpr std::size_t kQ5KBlockBytes = 176;
-
 template<WeightType kType>
 __device__ __forceinline__ std::size_t RoutedF16RowBytes(std::size_t k) {
   return kType == WeightType::kQ4_K   ? (k / 256) * sizeof(Q4KBlock)
@@ -421,31 +407,6 @@ __device__ __forceinline__ std::uint32_t SpreadHighBits(std::uint32_t bits) {
   // 0x00204081 = 1 + 2^7 + 2^14 + 2^21: bit b of `bits` lands at 8b, every
   // cross term falls off the 0x01010101 mask.
   return (__umul24(bits, 0x00204081U) & 0x01010101U) << 4U;
-}
-
-/// Lane i receives lane i ^ 16's value (XorLane(v, 16)) without tying the
-/// result to v: every lane is active, so the instruction's old operand is
-/// never read and needs no copy of v.
-__device__ __forceinline__ std::uint32_t SwapHalves(std::uint32_t v) {
-  std::uint32_t old;
-  asm("" : "=v"(old));
-  return static_cast<std::uint32_t>(
-      __builtin_amdgcn_permlanex16(static_cast<int>(old), static_cast<int>(v),
-                                   0x76543210, 0xfedcba98, false, false));
-}
-
-/// Four halves from four code bytes: 1024 + q as F16, minus `magic` (1024,
-/// or 1152 for a signed byte carried as q + 128), then the affine.
-__device__ __forceinline__ void CodesToHalves(std::uint32_t codes,
-                                              __half2 magic, __half2 scale2,
-                                              __half2 bias2, __half2& lo,
-                                              __half2& hi) {
-  const std::uint32_t p0 =
-      __builtin_amdgcn_perm(codes, kHalfMagic, 0x01050004U);
-  const std::uint32_t p1 =
-      __builtin_amdgcn_perm(codes, kHalfMagic, 0x03070206U);
-  lo = __hfma2(__hadd2(__builtin_bit_cast(__half2, p0), magic), scale2, bias2);
-  hi = __hfma2(__hadd2(__builtin_bit_cast(__half2, p1), magic), scale2, bias2);
 }
 
 template<WeightType kType, int BM, int BN, int BK>
@@ -980,6 +941,8 @@ __launch_bounds__(256) __global__
   // Q5_K: 256-element superblocks (header, high bits, codes), decoded per
   // K32 block as RoutedF16GEMMKernel does.
   constexpr bool kQ5K = kType == WeightType::kQ5_K;
+  // Q6_K: each lane builds its K16 half's 16 codes (one scale) at fetch.
+  constexpr bool kQ6K = kType == WeightType::kQ6_K;
   constexpr int kBlockBytes = kQ5 ? 24 : 34;
   // Activation stage: [kb][16-element quarter][token][16 B], as in
   // RoutedF16GEMMKernel, one padding slot per quarter plane.
@@ -1003,8 +966,9 @@ __launch_bounds__(256) __global__
       std::min(kTokTiles, (bucket_rows - t_local + 15) / 16);
   const int num_kb = static_cast<int>(k / 32);
   const int m_i = static_cast<int>(m);
-  const std::size_t row_bytes =
-      kQ5K ? (k / 256) * kQ5KBlockBytes : (k / 32) * kBlockBytes;
+  const std::size_t row_bytes = kQ5K   ? (k / 256) * kQ5KBlockBytes
+                                : kQ6K ? (k / 256) * kQ6KBlockBytes
+                                       : (k / 32) * kBlockBytes;
 
   const int tid = static_cast<int>(threadIdx.x);
   const int wave_id = tid >> 5;
@@ -1066,6 +1030,19 @@ __launch_bounds__(256) __global__
       q5k_h[S] = sb[0];
       q5k_qh[S] = sb[1 + f_c];
       q5k_c[S] = sb[3 + (sb32 / 2) * 2 + f_c];
+    } else if constexpr (kQ6K) {
+#pragma unroll
+      for (int b = 0; b < BK; ++b) {
+        const int blk = kb0 + b;
+        const std::uint8_t* sb = w_row + (blk / 8) * kQ6KBlockBytes;
+        std::uint32_t codes[4];
+        Q6KCodes(sb, blk % 8, f_c, codes);
+        w_codes[S][b] = make_uint4(codes[0], codes[1], codes[2], codes[3]);
+        const float scale =
+            Q6KScale(sb, 8 * ((blk % 8) / 4) + 2 * (blk % 4) + f_c);
+        w_head[S][b] =
+            __builtin_bit_cast(std::uint32_t, __floats2half2_rn(scale, 0.0F));
+      }
     } else {
 #pragma unroll
       for (int b = 0; b < BK; ++b) {
@@ -1093,7 +1070,7 @@ __launch_bounds__(256) __global__
   for (int j = 0; j < kTokTiles; ++j)
     acc[j] = v8f{0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F};
 
-  constexpr float kMagic = kQ5 || kQ5K ? -1024.0F : -1152.0F;
+  constexpr float kMagic = kQ5 || kQ5K ? -1024.0F : kQ6K ? -1056.0F : -1152.0F;
   const __half2 magic = __floats2half2_rn(kMagic, kMagic);
   const auto compute_stage = [&]<int S>(int kb0) {
 #pragma unroll
@@ -1154,6 +1131,8 @@ __launch_bounds__(256) __global__
                 SpreadHighBits((w_high[S][kb] >> (16 * f_c + 4 * i)) & 0xFU);
         } else if constexpr (kQ5K) {
           nib = words[i] | SpreadHighBits((q5k_high >> (4 * i)) & 0xFU);
+        } else if constexpr (kQ6K) {
+          nib = words[i];
         } else {
           nib = words[i] ^ 0x80808080U;
         }
@@ -1755,6 +1734,7 @@ bool LaunchRoutedF16(const void* w, WeightType type, const __half* x,
                          out_half, m, k);
       return true;
     default:
+      // Q6_K rows take RoutedDownF16Kernel (128-row tiles) only.
       return false;
   }
 }
@@ -1766,7 +1746,10 @@ bool RoutedF16Gemm(const void* w, WeightType type, const __half* x,
                    const float* swiglu_gate, float* out, __half* out_half,
                    std::size_t m, std::size_t k, hipStream_t stream) {
   const std::size_t block_elems =
-      (type == WeightType::kQ4_K || type == WeightType::kQ5_K) ? 256 : 64;
+      (type == WeightType::kQ4_K || type == WeightType::kQ5_K ||
+       type == WeightType::kQ6_K)
+          ? 256
+          : 64;
   if (m == 0 || k == 0 || k % block_elems != 0 || n_tiles == 0 ||
       (out_half == nullptr) == (out == nullptr)) {
     return false;
@@ -1788,6 +1771,7 @@ bool RoutedF16Gemm(const void* w, WeightType type, const __half* x,
           type == WeightType::kQ5_1   ? RoutedDownF16Kernel<WeightType::kQ5_1>
           : type == WeightType::kQ8_0 ? RoutedDownF16Kernel<WeightType::kQ8_0>
           : type == WeightType::kQ5_K ? RoutedDownF16Kernel<WeightType::kQ5_K>
+          : type == WeightType::kQ6_K ? RoutedDownF16Kernel<WeightType::kQ6_K>
                                       : nullptr;
       if (kernel == nullptr)
         return false;
@@ -1808,13 +1792,16 @@ bool RoutedGatedF16Gemm(const void* gate, const void* up, WeightType type,
                         std::size_t m, std::size_t k, hipStream_t stream) {
   // 128-token tiles decode each expert's weights once per wide bucket; in
   // prefill they also beat narrower tiles on short buckets.
-  if (m == 0 || k == 0 || k % 256 != 0 || n_tiles == 0 || out == nullptr) {
+  // The K-quant pairs read 256-element superblocks; the Q8_0 pair reads 32.
+  const std::size_t block = type == WeightType::kQ8_0 ? 64 : 256;
+  if (m == 0 || k == 0 || k % block != 0 || n_tiles == 0 || out == nullptr) {
     return false;
   }
   const dim3 grid(static_cast<unsigned int>((m + 63) / 64), n_tiles);
   const auto kernel =
       type == WeightType::kQ4_K   ? RoutedPairF16Kernel<WeightType::kQ4_K>
       : type == WeightType::kQ5_K ? RoutedPairF16Kernel<WeightType::kQ5_K>
+      : type == WeightType::kQ8_0 ? RoutedPairQ8F16Kernel
                                   : nullptr;
   if (kernel == nullptr)
     return false;
@@ -1960,7 +1947,13 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
   const int wave_tok = wave_id % WN;
   // Group row tiles for the narrow HC up projection. The tile grid's row
   // count is divisible by kRowGroup; every dot product keeps its K order.
-  const RasterTile tile = GroupedRasterTile<BN>();
+  // A row group spanning every row tile (the SSM output walk) already
+  // sweeps a token tile's rows back to back; it keeps the single 4,096-token
+  // group (smaller ones made that walk 8 % slower at 4,096 tokens).
+  const RasterTile tile = GroupedRasterTile<BN>(
+      std::size_t{kRowGroup} * BM >= m
+          ? 4096U
+          : RasterGroupTokens(batch, m, k, kRawWeights ? 64 : 34));
   const unsigned row_group = tile.row_tile / kRowGroup;
   const unsigned within =
       (tile.row_tile % kRowGroup) * tile.group_width + tile.group_tile;
@@ -2298,10 +2291,11 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
             if constexpr (kYarn)
               freq = YarnFrequency(freq, lane_id, attention.yarn);
             float sn = 0.0F, cs = 0.0F;
-            sincosf(qwen::vision::RopePosition(
-                        attention.rope, *attention.position + tok, lane_id) *
-                        freq,
-                    &sn, &cs);
+            qwen::vision::RopeSinCos(
+                qwen::vision::RopePosition(attention.rope,
+                                           *attention.position + tok, lane_id) *
+                    freq,
+                &sn, &cs);
             if constexpr (kYarn)
               YarnScale(sn, cs, attention.yarn);
             const float lo = __fmaf_rn(v[0], cs, -__fmul_rn(v[1], sn));
@@ -2706,6 +2700,18 @@ bool DenseBf16Gemm(const void* w, const void* x, float* out, std::size_t batch,
                        dim3((batch + 127) / 128, (m + 255) / 256),
                        dim3(kThreads), 0, stream, w,
                        static_cast<const __half*>(x), out, batch, m, k);
+    return true;
+  }
+  if (m % 32 == 0 && m <= 512 && k > 4096) {
+    // The hyper-connection down projection [rank, 4 x hidden] over a whole
+    // prompt: 32-row tiles give its 8 rank tiles and the whole batch enough
+    // blocks to fill the device (64-row tiles left 64 blocks at 2,048
+    // tokens, 1.6 waves on 40 CUs).
+    hipLaunchKernelGGL((DenseF16GEMMKernel<32, 128, 2, 1, 8, 1, false, false,
+                                           false, false, true>),
+                       dim3((batch + 127) / 128, (m + 31) / 32), dim3(kThreads),
+                       0, stream, w, static_cast<const __half*>(x), out, batch,
+                       m, k);
     return true;
   }
   hipLaunchKernelGGL((DenseF16GEMMKernel<64, 128, 2, 2, 4, 1, false, false,

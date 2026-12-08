@@ -75,6 +75,8 @@ Executor::Scratch Executor::RowScratch(const Scratch& b, std::uint32_t offset,
   auto s = b;
   s.tokens += r;
   s.res += r * c.HcDim();
+  if (s.res16 != nullptr)
+    s.res16 += r * c.HcDim();
   s.xn += r * c.HcDim();
   s.xn_half += r * c.HcDim();
   s.lo += r * c.hc_low_rank;
@@ -1281,7 +1283,7 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
                       rows, error))
         return false;
       if (dflash2())
-        CaptureDflash(il, base.res, rows, false, {});
+        CaptureDflash(il, base.res, base.mixed, rows, false, {});
       if (l.linear) {
         if ((!l.ssm_in.empty()
                  ? !DenseBatch(l.ssm_in, base.mixed, base.qkvz, rows, error)

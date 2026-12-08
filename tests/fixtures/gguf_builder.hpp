@@ -74,6 +74,17 @@ public:
     metadata_count_++;
   }
 
+  void AddMetadataStringArray(std::string_view key,
+                              const std::vector<std::string_view>& values) {
+    AppendString(key);
+    AppendPod(static_cast<std::uint32_t>(gufo::core::GgufValueType::kArray));
+    AppendPod(static_cast<std::uint32_t>(gufo::core::GgufValueType::kString));
+    AppendPod(static_cast<std::uint64_t>(values.size()));
+    for (const auto value : values)
+      AppendString(value);
+    metadata_count_++;
+  }
+
   void AddMetadataInt32Array(std::string_view key,
                              const std::vector<std::int32_t>& values) {
     AppendString(key);

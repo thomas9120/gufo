@@ -33,9 +33,9 @@ Reasoning Defaults:
 
 Speculative:
       --speculative <MODE>     HTTP draft backend: dspark, dflash2, mtp, or off
-      --dflash-model <PATH>    Path to Qwen DFlash2 GGUF file
+      --dflash-model <PATH>    Path to the DFlash2 drafter
       --draft-policy <POLICY>  Deprecated and ignored: each model sets its draft length
-      --dspark-model <PATH>    Path to DeepSeek V4 Flash DSpark support GGUF file
+      --dspark-model <PATH>    Path to DeepSeek V4.1 Flash DSpark draft GGUF file
       --mtp-model <PATH>       Path to the MTP draft GGUF (Qwen3.8-Flash-Next: mtp-...-shared-*.gguf). For Qwen4-35B-A3B with embedded MTP weights, pass the same GGUF as --model (the first shard if split).
   -d, --draft-tokens <N>       Deprecated and ignored: each model sets its draft length
       --min-draft-tokens <N>   Deprecated and ignored: each model sets its draft length
@@ -52,6 +52,7 @@ Scheduling:
 
 Cache:
       --cache-ram-bytes <N|off>       Retained RAM-cache byte budget (default: 0 = auto: half of free RAM, at most 32 GiB; explicit values may use free RAM minus 4 GiB). off keeps no RAM checkpoints and commits no cache memory; sessions still reuse their own live state, and --cache-disk still works (Qwen and Flash-Next then use up to 512 MiB of backing for disk captures)
+      --cache-ram-reserve-bytes <N>   RAM the cache leaves to the OS and other processes (default: 4294967296). When set, the automatic RAM-cache budget uses all free RAM above it instead of half, without the 32 GiB cap; the cache gives memory back when other processes push free RAM below it
       --cache-disk <DIR>              Opt-in restart-safe continuation cache directory (Flash-Next: owned by one process)
       --cache-disk-bytes <N>          Retained disk-cache byte budget (default: 8589934592)
       --cache-disk-staging-bytes <N>  Flash-Next: pinned disk transfer buffer allocated at startup within the RAM ceiling, not a checkpoint size limit (default: 0 = 8 MiB). Other models: RAM limit for queued snapshots and each disk read (default: 0 = auto, at most the disk budget and 1/8 available RAM)

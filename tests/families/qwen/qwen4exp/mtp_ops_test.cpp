@@ -102,16 +102,22 @@ void CheckQ4_0MtpUpload() {
                             .name = tensor->name};
   };
   const auto q4 = [&](std::uint32_t cols, std::uint32_t rows,
-                      std::uint32_t experts = 1) {
+                      std::uint32_t experts = 1, std::size_t first_row = 0) {
     auto tensor = mapped_tensor("packed");
     tensor.cols = cols;
     tensor.rows = rows;
     tensor.experts = experts;
+    const std::size_t byte_offset = first_row * (cols / 32) * kQ4Bytes;
+    tensor.data = static_cast<const std::uint8_t*>(tensor.data) + byte_offset;
+    tensor.file_offset += byte_offset;
     return tensor;
   };
   model::MtpWeights mtp;
   auto& layer = mtp.block;
   layer.nextn_eh_proj = q4(2 * kCols, kRows);
+  layer.attn_q = q4(kCols, 1, 1, 0);
+  layer.attn_k = q4(kCols, 1, 1, 1);
+  layer.attn_v = q4(kCols, 1, 1, 2);
   layer.attn_out = q4(kCols, kRows);
   layer.ffn_down_exps = q4(kCols, kRows, 2);
   layer.hc_attn.down = q4(kCols, kRows);
@@ -157,6 +163,10 @@ void CheckQ4_0MtpUpload() {
   check("MTP embedding half", uploaded.nextn_fc_embedding, GgmlType::kQ8_0, 1,
         0, 2);
   check("MTP hidden half", uploaded.nextn_fc_hidden, GgmlType::kQ8_0, 1, 1, 2);
+  check("MTP stacked QKV", uploaded.attn_qkv, GgmlType::kQ8_0, 1, 0, 1);
+  if (!uploaded.attn_q.empty() || !uploaded.attn_k.empty() ||
+      !uploaded.attn_v.empty())
+    throw std::runtime_error("MTP stacked QKV left separate Q/K/V tensors");
   check("MTP attention output", uploaded.attn_out, GgmlType::kQ8_0, 1, 0, 1);
   check("MTP routed experts", uploaded.ffn_down_exps, GgmlType::kQ8_0, 2, 0, 1);
   check("MTP mixer down", uploaded.hc_attn.down, GgmlType::kQ8_0, 1, 0, 1);
@@ -545,7 +555,8 @@ int HostNearest(float value) {
   return static_cast<int>(std::nearbyint(value));
 }
 
-float HostQkx2(const float* x, const float* w, float* the_min) {
+float HostQkx2(const float* x, const float* w, float* the_min,
+               std::uint8_t* codes) {
 #if defined(__clang__)
 #pragma clang fp contract(off)
 #endif
@@ -559,6 +570,7 @@ float HostQkx2(const float* x, const float* w, float* the_min) {
   if (min > 0)
     min = 0;
   if (max == min) {
+    std::fill_n(codes, 32, 0);
     *the_min = -min;
     return 0;
   }
@@ -567,6 +579,7 @@ float HostQkx2(const float* x, const float* w, float* the_min) {
   float best = 0;
   for (int i = 0; i < 32; ++i) {
     const int l = std::clamp(HostNearest(iscale * (x[i] - min)), 0, 15);
+    codes[i] = static_cast<std::uint8_t>(l);
     const float diff = scale * static_cast<float>(l) + min - x[i];
     best += w[i] * (diff * diff);
   }
@@ -597,6 +610,9 @@ float HostQkx2(const float* x, const float* w, float* the_min) {
       error += w[i] * (diff * diff);
     }
     if (error < best) {
+      for (int i = 0; i < 32; ++i)
+        codes[i] = static_cast<std::uint8_t>(
+            std::clamp(HostNearest(iscale * (x[i] - min)), 0, 15));
       best = error;
       scale = this_scale;
       min = this_min;
@@ -611,6 +627,7 @@ void HostQ4K(const float* x, std::uint8_t* out) {
 #pragma clang fp contract(off)
 #endif
   float scales[8], mins[8], max_scale = 0, max_min = 0;
+  std::uint8_t codes[256]{};
   for (int j = 0; j < 8; ++j) {
     const float* v = x + 32 * j;
     float sum_x2 = 0;
@@ -620,7 +637,7 @@ void HostQ4K(const float* x, std::uint8_t* out) {
     float w[32];
     for (int i = 0; i < 32; ++i)
       w[i] = av_x + std::fabs(v[i]);
-    scales[j] = HostQkx2(v, w, &mins[j]);
+    scales[j] = HostQkx2(v, w, &mins[j], codes + 32 * j);
     max_scale = std::max(max_scale, scales[j]);
     max_min = std::max(max_min, mins[j]);
   }
@@ -647,7 +664,7 @@ void HostQ4K(const float* x, std::uint8_t* out) {
   const auto dmin = static_cast<_Float16>(max_min / 63.0F);
   std::memcpy(out, &d, 2);
   std::memcpy(out + 2, &dmin, 2);
-  std::uint8_t codes[256]{};
+  // A zero 6-bit scale keeps the search's codes, as ggml does.
   for (int j = 0; j < 8; ++j) {
     const float scale = static_cast<float>(d) * static_cast<float>(sc[j]);
     const float shift = static_cast<float>(dmin) * static_cast<float>(m[j]);
