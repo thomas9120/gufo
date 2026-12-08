@@ -38,6 +38,8 @@ ones the model would give on its own, only faster.
 
 Without the drafter, `--speculative mtp` uses the model's own built-in
 predictor. It needs no extra file and is still faster than plain generation.
+Gufo also reads the built-in MTP head in Bartowski's Q6_K GGUF, which uses
+Q4_0 for some MTP weights.
 
 To accept images, add `--mmproj <path>` with the image projector path that
 `gufo model install` printed.

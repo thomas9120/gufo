@@ -2,22 +2,29 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <fstream>
 #include <iostream>
 #include <limits>
 #include <memory>
 #include <numeric>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "src/families/qwen/kernels/ops/token.hpp"
 #include "src/families/qwen/qwen4exp_engine/mtp_sampling.hpp"
+#include "src/families/qwen/qwen4exp_engine/rocm/device_model.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/kernels.hpp"
+#include "src/runtime/quant/ggml_dequant.hpp"
 #include "src/runtime/sampling/sampling.hpp"
+#include "tests/fixtures/gguf_builder.hpp"
+#include "tests/support/temporary_directory.hpp"
 
 namespace q = gufo::models::qwen4exp::rocm;
 namespace {
@@ -38,6 +45,134 @@ auto Allocate(std::size_t count) {
   T* pointer = nullptr;
   CheckHip(hipMalloc(&pointer, count * sizeof(T)), "allocate");
   return std::unique_ptr<T, DeviceDelete>(pointer);
+}
+
+void CheckQ4_0MtpUpload() {
+  namespace model = gufo::models::qwen4exp;
+  using gufo::core::GgmlType;
+  constexpr std::uint32_t kCols = 32;
+  constexpr std::uint32_t kRows = 3;
+  constexpr std::size_t kQ4Bytes = 18;
+  constexpr std::size_t kQ8Bytes = 34;
+  // Each row and half starts with different codes, so copies that use the
+  // wrong row pitch, projection half, or expert cannot compare equal.
+  std::array<std::uint8_t, 2 * kRows * kQ4Bytes> packed{};
+  for (std::size_t block = 0; block < 2 * kRows; ++block) {
+    auto* bytes = packed.data() + block * kQ4Bytes;
+    bytes[1] = 0x3c;  // F16 scale 1.
+    for (std::size_t j = 0; j < 16; ++j) {
+      const auto lo = (block + j) % 16;
+      const auto hi = (15 - j + block) % 16;
+      bytes[2 + j] = static_cast<std::uint8_t>(lo | (hi << 4));
+    }
+  }
+
+  constexpr std::size_t kGateOffset = 128;
+  constexpr std::size_t kPayloadBytes = kGateOffset + kCols * sizeof(float);
+  gufo::test_fixture::GgufBuilder builder;
+  builder.AddTensor("packed", {kCols, 2 * kRows}, GgmlType::kQ4_0, 0);
+  builder.AddTensor("gates", {kCols}, GgmlType::kF32, kGateOffset);
+  auto gguf = builder.Build(kPayloadBytes);
+  auto* payload = gguf.data() + gguf.size() - kPayloadBytes;
+  std::memcpy(payload, packed.data(), packed.size());
+  std::memset(payload + kGateOffset, 0, kCols * sizeof(float));
+  const TemporaryDirectory temp("gufo-q4-mtp-upload");
+  const auto path = temp.path() / "upload.gguf";
+  std::ofstream out(path, std::ios::binary);
+  out.write(reinterpret_cast<const char*>(gguf.data()),
+            static_cast<std::streamsize>(gguf.size()));
+  out.close();
+  if (!out)
+    throw std::runtime_error("write synthetic upload GGUF");
+
+  std::string error;
+  const auto reader = gufo::core::GgufReader::OpenFile(path, &error);
+  if (!reader)
+    throw std::runtime_error("open synthetic upload GGUF: " + error);
+  const auto mapped_tensor = [&](std::string_view name) {
+    const auto* tensor = reader->FindTensor(name);
+    if (!tensor)
+      throw std::runtime_error("missing synthetic tensor " + std::string(name));
+    const auto offset = static_cast<const std::uint8_t*>(tensor->data) -
+                        static_cast<const std::uint8_t*>(reader->GetData());
+    return model::TensorRef{.data = tensor->data,
+                            .type = tensor->type,
+                            .cols = tensor->dimensions[0],
+                            .file_offset = static_cast<std::uint64_t>(offset),
+                            .name = tensor->name};
+  };
+  const auto q4 = [&](std::uint32_t cols, std::uint32_t rows,
+                      std::uint32_t experts = 1, std::size_t first_row = 0) {
+    auto tensor = mapped_tensor("packed");
+    tensor.cols = cols;
+    tensor.rows = rows;
+    tensor.experts = experts;
+    const std::size_t byte_offset = first_row * (cols / 32) * kQ4Bytes;
+    tensor.data = static_cast<const std::uint8_t*>(tensor.data) + byte_offset;
+    tensor.file_offset += byte_offset;
+    return tensor;
+  };
+  model::MtpWeights mtp;
+  auto& layer = mtp.block;
+  layer.nextn_eh_proj = q4(2 * kCols, kRows);
+  layer.attn_q = q4(kCols, 1, 1, 0);
+  layer.attn_k = q4(kCols, 1, 1, 1);
+  layer.attn_v = q4(kCols, 1, 1, 2);
+  layer.attn_out = q4(kCols, kRows);
+  layer.ffn_down_exps = q4(kCols, kRows, 2);
+  layer.hc_attn.down = q4(kCols, kRows);
+  layer.hc_attn.inject = q4(kCols, kRows);
+  layer.router = layer.shexp_gate_inp = mapped_tensor("gates");
+  model::ModelWeights trunk;
+  trunk.config.hc_count = 4;
+  const auto device =
+      q::DeviceModel::Upload(trunk, *reader, &mtp, reader.get(), &error);
+  if (!device)
+    throw std::runtime_error("upload synthetic Q4_0 MTP tensors: " + error);
+
+  const auto check = [&](const char* name, const q::DeviceTensor& tensor,
+                         GgmlType type, std::uint32_t experts,
+                         std::size_t first_block, std::size_t block_stride) {
+    if (tensor.empty() || tensor.type != type || tensor.cols != kCols ||
+        tensor.rows != kRows || tensor.experts != experts)
+      throw std::runtime_error(std::string(name) +
+                               ": unexpected upload type or shape");
+    const std::size_t row_bytes =
+        type == GgmlType::kF32 ? kCols * sizeof(float) : kQ8Bytes;
+    std::vector<std::uint8_t> copied(kRows * experts * row_bytes);
+    CheckHip(hipMemcpy(copied.data(), tensor.data, copied.size(),
+                       hipMemcpyDeviceToHost),
+             name);
+    for (std::size_t row = 0; row < kRows * experts; ++row) {
+      const auto block = first_block + row * block_stride;
+      std::array<float, kCols> expected, actual;
+      gufo::quant::DequantizeQ4_0(packed.data() + block * kQ4Bytes,
+                                  expected.data(), kCols);
+      const auto* uploaded = copied.data() + row * row_bytes;
+      if (type == GgmlType::kF32)
+        std::memcpy(actual.data(), uploaded, row_bytes);
+      else
+        gufo::quant::DequantizeQ8_0(uploaded, actual.data(), kCols);
+      if (actual != expected)
+        throw std::runtime_error(std::string(name) +
+                                 ": Q4_0 values changed at row " +
+                                 std::to_string(row));
+    }
+  };
+  const auto& uploaded = device->mtp();
+  check("MTP embedding half", uploaded.nextn_fc_embedding, GgmlType::kQ8_0, 1,
+        0, 2);
+  check("MTP hidden half", uploaded.nextn_fc_hidden, GgmlType::kQ8_0, 1, 1, 2);
+  check("MTP stacked QKV", uploaded.attn_qkv, GgmlType::kQ8_0, 1, 0, 1);
+  if (!uploaded.attn_q.empty() || !uploaded.attn_k.empty() ||
+      !uploaded.attn_v.empty())
+    throw std::runtime_error("MTP stacked QKV left separate Q/K/V tensors");
+  check("MTP attention output", uploaded.attn_out, GgmlType::kQ8_0, 1, 0, 1);
+  check("MTP routed experts", uploaded.ffn_down_exps, GgmlType::kQ8_0, 2, 0, 1);
+  check("MTP mixer down", uploaded.hc_attn.down, GgmlType::kQ8_0, 1, 0, 1);
+  check("MTP mixer inject", uploaded.hc_attn.inject, GgmlType::kF32, 1, 0, 1);
+  std::cout
+      << "Q4_0 MTP upload preserved projection, expert and mixer values\n";
 }
 
 void CheckPenaltyArgmax(std::uint32_t vocab) {
@@ -834,6 +969,7 @@ void CheckQ4KSketch() {
 
 int main() {
   try {
+    CheckQ4_0MtpUpload();
     CheckQ4KDraftHead();
     CheckQ4KSketch();
     CheckRemapDraftIds();
