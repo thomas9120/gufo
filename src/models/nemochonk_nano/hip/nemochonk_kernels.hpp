@@ -415,4 +415,6 @@ bool TryPackMxfp4E2(hipStream_t s, Mxfp4Experts& w, int experts);
 /// F32 -> BF16 (round to nearest even); sets *inexact when any value changes.
 void ToBf16(hipStream_t s, const float* x, std::uint16_t* y, std::size_t n,
             int* inexact);
+/// BF16 -> F32 (bit-exact widening, quietening signaling NaNs).
+void Bf16ToF32(hipStream_t s, const std::uint16_t* x, float* y, std::size_t n);
 }  // namespace gufo::models::nemochonk::hipk

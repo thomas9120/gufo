@@ -81,10 +81,12 @@ private:
   std::vector<char> bytes_;
 };
 
-/// A GGUF v3 image: `kvs`, then `tensors` laid out back to back (32-byte
-/// aligned) with zeroed payloads.
-inline std::vector<char> BuildGguf(const std::vector<Kv>& kvs,
-                                   const std::vector<TensorSpec>& tensors) {
+/// A GGUF v3 header (32-byte aligned) without allocating the payload buffer.
+/// Sets *payload_bytes to the byte length of the data section.
+inline std::vector<char> BuildGgufHeader(const std::vector<Kv>& kvs,
+                                         const std::vector<TensorSpec>& tensors,
+                                         std::uint64_t* payload_bytes,
+                                         bool share_offsets = false) {
   Writer w;
   w.Pod<char>('G');
   w.Pod<char>('G');
@@ -97,7 +99,7 @@ inline std::vector<char> BuildGguf(const std::vector<Kv>& kvs,
     w.Str(kv.key);
     w.Val(kv.value);
   }
-  std::uint64_t offset = 0;
+  std::uint64_t total = 0;
   for (const auto& t : tensors) {
     w.Str(t.name);
     w.Pod<std::uint32_t>(static_cast<std::uint32_t>(t.dims.size()));
@@ -105,12 +107,30 @@ inline std::vector<char> BuildGguf(const std::vector<Kv>& kvs,
       w.Pod(d);
     }
     w.Pod<std::uint32_t>(t.type);
-    w.Pod(offset);
-    offset += (t.bytes + 31) / 32 * 32;
+    const std::uint64_t aligned = (t.bytes + 31) / 32 * 32;
+    if (share_offsets) {
+      w.Pod<std::uint64_t>(0);
+      if (aligned > total)
+        total = aligned;
+    } else {
+      w.Pod(total);
+      total += aligned;
+    }
   }
   w.Pad(32);
-  w.bytes().resize(w.bytes().size() + offset, 0);
+  if (payload_bytes != nullptr)
+    *payload_bytes = total;
   return std::move(w.bytes());
+}
+
+/// A GGUF v3 image: `kvs`, then `tensors` laid out back to back (32-byte
+/// aligned) with zeroed payloads.
+inline std::vector<char> BuildGguf(const std::vector<Kv>& kvs,
+                                   const std::vector<TensorSpec>& tensors) {
+  std::uint64_t payload = 0;
+  auto bytes = BuildGgufHeader(kvs, tensors, &payload);
+  bytes.resize(bytes.size() + static_cast<std::size_t>(payload), 0);
+  return bytes;
 }
 
 }  // namespace nemochonk_test

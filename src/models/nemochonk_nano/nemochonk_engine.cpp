@@ -6,6 +6,7 @@
 #include <cstring>
 #include <filesystem>
 #include <functional>
+#include <gufo/ext/experimental/admission_query.hpp>
 #include <gufo/ext/experimental/device_error.hpp>
 #include <gufo/ext/experimental/expert_stream.hpp>
 #include <gufo/ext/experimental/host_allocations.hpp>
@@ -14,6 +15,7 @@
 #include <gufo/ext/experimental/weight_upload.hpp>
 #include <gufo/ext/gguf_reader.hpp>
 #include <gufo/ext/host_budget.hpp>
+#include <gufo/ext/platform/pages.hpp>
 #include <gufo/ext/platform/prefault.hpp>
 #include <numeric>
 #include <stdexcept>
@@ -142,6 +144,10 @@ public:
   // ---- planning ----
   void PlanQ8(std::size_t n, std::size_t k) { total_ += Q8Bytes(n, k); }
   void PlanBytes(std::size_t bytes) { total_ += Up(bytes); }
+  void PlanF32(Tensor t) {
+    if (t != nullptr)
+      PlanBytes(t->ElementCount() * sizeof(float));
+  }
   [[nodiscard]] std::size_t total() const { return total_; }
 
   void Begin(void* arena) {
@@ -215,18 +221,36 @@ public:
   const float* F32(Tensor t) {
     if (t == nullptr)
       return nullptr;
-    void* dev = Take(t->size_bytes);
-    Queue(t->data, t->size_bytes, dev);
+    const std::size_t n = t->ElementCount();
+    void* dev = Take(n * sizeof(float));
+    if (t->type == core::GgmlType::kF32) {
+      Queue(t->data, t->size_bytes, dev);
+    } else if (t->type == core::GgmlType::kBF16) {
+      auto* dst = static_cast<float*>(dev);
+      Stage(t, [=, this](const void* raw) {
+        hipk::Bf16ToF32(s_, static_cast<const std::uint16_t*>(raw), dst, n);
+      });
+    } else {
+      throw std::logic_error("nemochonk: unexpected F32 weight type");
+    }
     return static_cast<const float*>(dev);
   }
-  /// An F32 matrix held as BF16 when every value is a BF16 value (the
-  /// released routers are BF16 widened to F32), otherwise as F32.
+  /// An F32 or BF16 matrix held as BF16 when already BF16 or when every value
+  /// is a BF16 value (the released routers are BF16 widened to F32), otherwise
+  /// as F32.
   hipk::DenseMatrix Dense(Tensor t) {
     hipk::DenseMatrix m;
     m.k = static_cast<int>(t->dimensions[0]);
     m.n = static_cast<int>(t->ElementCount() / t->dimensions[0]);
     void* dev = Take(t->size_bytes);
     m.data = dev;
+    if (t->type == core::GgmlType::kBF16) {
+      Queue(t->data, t->size_bytes, dev);
+      m.bf16 = true;
+      return m;
+    }
+    if (t->type != core::GgmlType::kF32)
+      throw std::logic_error("nemochonk: unexpected dense weight type");
     const std::size_t n = t->ElementCount();
     Flush();
     void* raw = staging_;
@@ -339,7 +363,7 @@ void LoadBlock(WeightLoader& L, const BlockWeights& w, bool plan,
     if (t == nullptr)
       return nullptr;  // the MTP block has no hyper-connections
     if (plan) {
-      L.PlanBytes(Bytes(t));
+      L.PlanF32(t);
       return nullptr;
     }
     return L.F32(t);
@@ -841,8 +865,8 @@ std::unique_ptr<Engine> Engine::Load(
         LoadBlock(P, b, true, &scratch, stream);
       P.PlanQ8(Config::kVocab, Config::kEmbd);  // token_embd
       P.PlanQ8(Config::kVocab, Config::kEmbd);  // output
-      P.PlanBytes(Bytes(w.output_norm));
-      P.PlanBytes(Bytes(w.hc_head_read));
+      P.PlanF32(w.output_norm);
+      P.PlanF32(w.hc_head_read);
     };
     bool stream = streaming.stream || streaming.cache_bytes != 0;
     if (!stream) {
@@ -860,7 +884,17 @@ std::unique_ptr<Engine> Engine::Load(
       const std::uint64_t needed = whole.total() + mtp_bytes +
                                    streaming.other_resident_bytes +
                                    kResidentReserveBytes;
-      const std::uint64_t available = ext::HostAvailableBytes();
+      std::uint64_t available = ext::HostAvailableBytes();
+      if (!platform::DevicePagesUseHostMemory()) {
+        if (const auto dedicated = hip::QueryDedicatedMemory(available)) {
+          std::size_t heap_free = 0, heap_total = 0;
+          if (mem::MemGetInfo(&heap_free, &heap_total) == hipSuccess)
+            available =
+                hip::DedicatedFreeBytes(heap_free, heap_total, *dedicated);
+          else
+            (void)hipGetLastError();
+        }
+      }
       stream = available != 0 && needed > available;
       e->streaming_decision_ = {stream, needed, available};
     }
@@ -911,9 +945,9 @@ std::unique_ptr<Engine> Engine::Load(
         DeviceBlock scratch;
         LoadBlock(M, mtp->block, true, &scratch);
         M.PlanQ8(eh->ElementCount() / eh->dimensions[0], eh->dimensions[0]);
-        M.PlanBytes(Bytes(mtp->enorm));
-        M.PlanBytes(Bytes(mtp->hnorm));
-        M.PlanBytes(Bytes(mtp->shared_head_norm));
+        M.PlanF32(mtp->enorm);
+        M.PlanF32(mtp->hnorm);
+        M.PlanF32(mtp->shared_head_norm);
       }
       const hip::WeightAllocator mtp_alloc(M.total());
       Check(mtp_alloc.Allocate(&e->mtp_arena_, M.total()), "MTP weights");
