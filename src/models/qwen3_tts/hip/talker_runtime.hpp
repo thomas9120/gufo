@@ -22,6 +22,18 @@ struct TalkerPrefillOutput {
   std::vector<float> layer0_output;
 };
 
+struct TalkerPrefillRequest {
+  /// An independent KV slot (0..kMaxBatchSlots-1).
+  std::size_t slot{0};
+  std::span<const float> input_embeddings;
+  std::size_t tokens{0};
+  TalkerPrefillOutput* output{nullptr};
+  /// Leading tokens that earlier calls put in the slot.
+  std::size_t prefilled{0};
+  bool ok{false};
+  std::string error{};
+};
+
 using TalkerPromptOutput = ::gufo::models::qwen3_tts::PromptOutput;
 using CustomVoicePromptOutput = TalkerPromptOutput;
 
@@ -34,6 +46,8 @@ struct VoiceClonePromptInput {
   std::size_t reference_frames{0};
   std::string_view language{"auto"};
   bool icl_mode{true};
+  bool dual_track{false};
+  bool end_of_text{true};
 };
 
 struct TalkerGenerationOutput {
@@ -60,11 +74,13 @@ public:
       std::span<const std::uint32_t> input_ids,
       std::span<const std::uint32_t> instruction_ids, std::string_view speaker,
       std::string_view language, CustomVoicePromptOutput* output,
-      std::string* error = nullptr) = 0;
+      std::string* error = nullptr, bool dual_track = false,
+      bool end_of_text = true) = 0;
   [[nodiscard]] virtual bool BuildVoiceDesignPrompt(
       std::span<const std::uint32_t> input_ids,
       std::span<const std::uint32_t> instruction_ids, std::string_view language,
-      TalkerPromptOutput* output, std::string* error = nullptr) = 0;
+      TalkerPromptOutput* output, std::string* error = nullptr,
+      bool dual_track = false, bool end_of_text = true) = 0;
   [[nodiscard]] virtual bool BuildVoiceClonePrompt(
       const VoiceClonePromptInput& input, TalkerPromptOutput* output,
       std::string* error = nullptr) = 0;
@@ -93,12 +109,14 @@ public:
                              std::size_t tokens, TalkerPrefillOutput* output,
                              std::string* error = nullptr);
 
-  /// Builds the official non-streaming CustomVoice prompt embeddings.
+  /// Builds the official non-streaming or dual-track CustomVoice prompt
+  /// embeddings.
   [[nodiscard]] bool BuildCustomVoicePrompt(
       std::span<const std::uint32_t> input_ids,
       std::span<const std::uint32_t> instruction_ids, std::string_view speaker,
       std::string_view language, CustomVoicePromptOutput* output,
-      std::string* error = nullptr) override;
+      std::string* error = nullptr, bool dual_track = false,
+      bool end_of_text = true) override;
 
   /// Builds the official VoiceDesign prompt. A non-empty instruction is
   /// required by the service even though the low-level builder accepts an
@@ -106,13 +124,20 @@ public:
   [[nodiscard]] bool BuildVoiceDesignPrompt(
       std::span<const std::uint32_t> input_ids,
       std::span<const std::uint32_t> instruction_ids, std::string_view language,
-      TalkerPromptOutput* output, std::string* error = nullptr) override;
+      TalkerPromptOutput* output, std::string* error = nullptr,
+      bool dual_track = false, bool end_of_text = true) override;
 
   /// Builds the Base model voice-clone prompt in full ICL or
   /// speaker-embedding-only mode.
   [[nodiscard]] bool BuildVoiceClonePrompt(
       const VoiceClonePromptInput& input, TalkerPromptOutput* output,
       std::string* error = nullptr) override;
+
+  /// Projects text token IDs into `[token_ids.size(), hidden_size]`
+  /// BF16-rounded talker text embeddings for live dual-track streaming.
+  [[nodiscard]] bool ProjectTextTokens(std::span<const std::uint32_t> token_ids,
+                                       std::vector<float>* embeddings,
+                                       std::string* error = nullptr);
 
   /// Greedily expands one first-codebook token into all codec groups.
   [[nodiscard]] bool PredictCodeFrame(std::span<const float> talker_hidden,
@@ -168,15 +193,15 @@ public:
   [[nodiscard]] std::size_t TalkerCodeGroups() const noexcept;
   [[nodiscard]] std::uint32_t TalkerEosTokenId() const noexcept;
 
-  /// Prefills one request into an independent KV slot (0..kMaxBatchSlots-1).
-  /// Slot 0 aliases the primary KV cache; higher slots allocate lazily from
-  /// the prompt length and grow on demand during decode up to
-  /// `maximum_tokens`.
-  [[nodiscard]] bool PrefillSlot(std::size_t slot,
-                                 std::span<const float> input_embeddings,
-                                 std::size_t tokens,
-                                 TalkerPrefillOutput* output,
-                                 std::string* error = nullptr);
+  /// Prefills requests for different slots, sharing one weight pass per layer.
+  /// Each gets the bits it would get alone, and `ok` or its own `error`, or
+  /// neither when more of it is left: a call runs all short prompts or, when
+  /// there is none, a part of a long one, and `prefilled` tells where the next
+  /// call goes on. It asks `may_run` first, with the tokens of the pass. The
+  /// slots allocate lazily from the prompt length and grow on demand during
+  /// decode up to `maximum_tokens`. Returns the tokens it has run.
+  std::size_t PrefillSlots(std::span<TalkerPrefillRequest> requests,
+                           const std::function<bool(std::size_t)>& may_run);
 
   /// Frees lazy KV caches allocated for extra batch slots (1..kMaxBatchSlots-1)
   /// once the worker goes idle so steady-state device memory matches C == 1.
@@ -221,17 +246,19 @@ private:
       CodePredictorOutput* output, bool collect_logits, std::string* error,
       std::span<const std::uint32_t> reference_codes = {});
 
-  [[nodiscard]] bool PrefillInternal(std::span<const float> input_embeddings,
-                                     std::size_t tokens,
-                                     TalkerPrefillOutput* output,
-                                     std::string* error, bool capture_layer0,
-                                     bool reuse_prefix);
+  std::size_t PrefillRequests(std::span<TalkerPrefillRequest> requests,
+                              bool capture_layer0, bool reuse_prompts,
+                              std::size_t part_rows,
+                              const std::function<bool(std::size_t)>& may_run);
+  [[nodiscard]] bool PrefillOne(TalkerPrefillRequest request,
+                                bool capture_layer0, bool reuse_prompts,
+                                std::string* error);
 
   [[nodiscard]] bool BuildConditionedPrompt(
       std::span<const std::uint32_t> input_ids,
       std::span<const std::uint32_t> instruction_ids, std::string_view speaker,
-      std::string_view language, bool include_speaker,
-      TalkerPromptOutput* output, std::string* error);
+      std::string_view language, bool include_speaker, bool dual_track,
+      bool end_of_text, TalkerPromptOutput* output, std::string* error);
 
   std::unique_ptr<Impl> impl_;
 };

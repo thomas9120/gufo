@@ -1,10 +1,10 @@
 # Qwen4 35B-A3B benchmarks
 
-Gufo columns as of December 18, 2026; llama.cpp as of December 4.
+Strix Halo Gufo columns as of December 24, 2026; llama.cpp as of December 4.
 
 Gufo rows come from `gufo serve` over HTTP (`tools/bench/bench-model.py`,
-release build `f87cc9d2`, ROCm 10.1, Strix Halo 128 GB): pp2048 + tg128 on a
-cached prefix of the given depth, greedy, thinking off. Depth 0 is no longer
+release build `33cb475f`, ROCm 10.1, Strix Halo 128 GB): pp2048 + tg128 on a
+cached prefix of the given depth, greedy, thinking off. Depth 0 is not
 measured; the grid starts at 4,096 tokens. The llama.cpp column is
 `llama-bench -fa 1` at `59b71652` and was not re-run.
 
@@ -12,19 +12,20 @@ measured; the grid starts at 4,096 tokens. The llama.cpp column is
 | Depth (tokens) | Gufo Prefill (tok/s) | llama.cpp Prefill (tok/s) | Gain | Gufo Decode (tok/s) | llama.cpp Decode (tok/s) | Gain |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | 0 | TODO | 1,282 | TODO | TODO | 42.5 | TODO |
-| 4,096 | 3,401.90 | TODO | TODO | 59.04 | TODO | TODO |
-| 8,192 | 3,325.61 | 1,119 | +197.2% | 58.99 | 40.0 | +47.5% |
-| 12,288 | 3,328.36 | TODO | TODO | 58.82 | TODO | TODO |
-| 16,384 | 3,278.98 | TODO | TODO | 58.94 | TODO | TODO |
-| 32,768 | 3,261.47 | 752 | +333.7% | 58.76 | 35.4 | +66.0% |
-| 65,536 | 3,067.56 | TODO | TODO | 58.31 | TODO | TODO |
-| 131,072 | 2,856.27 | TODO | TODO | 57.40 | TODO | TODO |
-| 262,144 | 2,567.56 | TODO | TODO | 56.14 | TODO | TODO |
-| 524,288 | 2,080.76 | TODO | TODO | 53.60 | TODO | TODO |
-| 1,000,000 | 1,404.45 | TODO | TODO | 49.51 | TODO | TODO |
+| 4,096 | 3,471.40 | TODO | TODO | 63.11 | TODO | TODO |
+| 8,192 | 3,537.14 | 1,119 | +216.1% | 63.58 | 40.0 | +58.9% |
+| 12,288 | 3,524.71 | TODO | TODO | 63.99 | TODO | TODO |
+| 16,384 | 3,490.82 | TODO | TODO | 64.64 | TODO | TODO |
+| 32,768 | 3,475.47 | 752 | +362.2% | 64.01 | 35.4 | +80.8% |
+| 65,536 | 3,145.22 | TODO | TODO | 63.69 | TODO | TODO |
+| 131,072 | 2,949.40 | TODO | TODO | 63.07 | TODO | TODO |
+| 262,144 | 2,731.13 | TODO | TODO | 60.64 | TODO | TODO |
+| 524,288 | 2,369.01 | TODO | TODO | 58.48 | TODO | TODO |
+| 1,000,000 | 1,987.70 | TODO | TODO | 53.78 | TODO | TODO |
 <!-- /bench -->
 
-An AR decode step reads about 3.14 GB of weights, 189 GB/s at 60.3 tok/s.
+An AR decode step reads about 3.14 GB of weights, 198 GB/s at 63.1 tok/s
+(depth 4,096).
 
 MTP over the same bench text (`-p 2048 -n 128 -r 3`): the model file's own
 Q5_K MTP block (re-encoded as Q8_0 at upload) 82.1 tok/s with 56 of 100
@@ -42,6 +43,74 @@ bench text: 82.9 → 86.7 tok/s (56 of 100 → 60 of 103 drafts accepted; the
 Q6_K experts change the text). Served greedy MTP over the 11 prompts of
 `docs/internal/models/qwen3.8-27b/artifacts/speculative-corpus.json`
 (256 tokens, one session): geometric mean 93.7 → 94.5 tok/s.
+
+## Decode with a screened head, December 22, 2026
+
+`main` `e355a35d8` against the [screened head, read-ahead and draft
+changes](EXPERIMENTS.md), release builds, gfx1151, one user, `gufo serve` at
+its default settings. Greedy decode tok/s is the geometric mean of seven
+requests, with the same text in both builds:
+
+| File | Drafter | main | Change set | Change |
+| --- | --- | ---: | ---: | ---: |
+| UD-Q4_K_XL | None | 60.12 | 64.26 | +6.9% |
+| UD-Q4_K_XL | MTP | 141.89 | 145.82 | +2.8% |
+| UD-Q4_K_XL | DFlash2 | 134.84 | 141.05 | +4.6% |
+| UD-Q8_K_XL | None | 45.94 | 49.31 | +7.3% |
+| UD-Q8_K_XL | MTP | 109.41 | 109.96 | +0.5% |
+
+Default sampling without a seed, UD-Q4_K_XL with MTP (ten kinds of request ×
+14, `29f0ddc4c` against the revision before the DFlash2 width change): 128.25 →
+144.43 tok/s pooled, +11.7% averaged over the kinds. With DFlash2 (× 12,
+`e355a35d8` against the change set): 134.11 → 140.98, +5.9%.
+
+`gufo bench -p 2048 -n 96 -r 2 --speculative off`, means of two alternating
+runs:
+
+| File | Depth | main pp2048 | pp2048 | main tg96 | tg96 | Change |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| UD-Q4_K_XL | 0 | 3,686 | 3,678 | 60.60 | 64.67 | +6.7% |
+| UD-Q4_K_XL | 8,192 | 3,500 | 3,499 | 58.61 | 62.73 | +7.0% |
+| UD-Q4_K_XL | 32,768 | 3,327 | 3,332 | 58.27 | 62.33 | +7.0% |
+| UD-Q8_K_XL | 0 | 3,454 | 3,447 | 46.28 | 49.64 | +7.3% |
+| UD-Q8_K_XL | 8,192 | 3,409 | 3,404 | 45.09 | 48.59 | +7.8% |
+| UD-Q8_K_XL | 32,768 | 3,236 | 3,237 | 44.91 | 48.31 | +7.6% |
+
+GPU memory after a long prompt: UD-Q4_K_XL with MTP 39.53 → 39.56 GiB,
+UD-Q8_K_XL 53.29 → 53.28.
+
+## Decode at depth with the two-bit head sketch, December 23, 2026
+
+`main` `e355a35d8` against the [head sketch and sampled copies](EXPERIMENTS.md)
+on top of the changes above, UD-Q4_K_XL, measured like [Flash-Next's
+table](../qwen3.8-flash-next/BENCHMARKS.md#decode-at-depth-with-the-two-bit-head-sketch-december-23-2026).
+Every greedy text is the same in both builds.
+
+| Prompt tokens | AR, main | AR | DFlash2, main | DFlash2 | MTP, main | MTP |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 8,528 | 57.76 | 64.40 (+11.5%) | 93.36 | 99.74 (+6.8%) | 103.40 | 106.27 (+2.8%) |
+| 35,578 | 58.47 | 64.95 (+11.1%) | 110.40 | 119.83 (+8.5%) | 111.79 | 119.22 (+6.6%) |
+| 111,059 | 57.58 | 63.88 (+10.9%) | 105.32 | 114.39 (+8.6%) | 103.46 | 109.62 (+6.0%) |
+| 297,251 | 55.48 | 61.28 (+10.5%) | 88.09 | 99.15 (+12.6%) | | |
+
+`gufo bench -p 64 -n 128 --speculative off` at depths 0, 2,048, 4,096 and 8,192:
+67.54, 65.56, 65.54 and 65.30 tok/s with UD-Q4_K_XL; 51.27, 50.32, 50.31 and
+50.18 with UD-Q8_K_XL.
+
+Four users share a queue of 72 requests (total tok/s). DFlash2, average of two
+alternating rounds: 205.7 → 211.0 at the default sampling (+2.6%) and 215.7 → 220.6
+greedy (+2.3%). MTP, one round with `--context 65536`: 177.1 → 191.4 (+8.1%) and
+201.7 → 203.3 (+0.8%).
+
+UD-Q8_K_XL, one user, `gufo serve` at its default settings, against `main`.
+Greedy is the geometric mean of the requests of at least 100 tokens (10, same
+text in both builds); default sampling covers ten kinds of request, eight times
+each, pooled, with the average change over kinds.
+
+| Drafter | Greedy, main | Greedy | Default sampling, main | Default sampling |
+| --- | ---: | ---: | ---: | ---: |
+| DFlash2 | 99.95 | 103.92 (+4.0%) | 99.34 | 108.93 (+9.5% ± 1.3) |
+| MTP | 102.51 | 105.35 (+2.8%) | 99.82 | 112.52 (+11.9% ± 1.3) |
 
 ## Batched decode series, December 13, 2026
 
@@ -65,26 +134,24 @@ output.
 
 ## UD-Q8_K_XL
 
-Gufo AR rows as of December 18, 2026, measured the same way as UD-Q4_K_XL
-above, except depths 65,536–1,000,000, measured December 20 with the build of
-[#2250](https://github.com/gufo-org/gufo/pull/2250) (`6d0a01ad`, deep prompt-row
-selection); llama.cpp is `llama-bench -fa 1` at `59b71652` on the same file. The
+Gufo AR rows as of December 24, 2026, measured the same way and with the same
+build as UD-Q4_K_XL above; llama.cpp is `llama-bench -fa 1` at `59b71652` on the same file. The
 MTP table below is from December 6 (`gufo bench`, the model file's own head).
 
 <!-- bench:single-ar-q8 -->
 | Depth (tokens) | Gufo Prefill (tok/s) | llama.cpp Prefill (tok/s) | Gain | Gufo Decode (tok/s) | llama.cpp Decode (tok/s) | Gain |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | 0 | TODO | 1,135 | TODO | TODO | 27.4 | TODO |
-| 4,096 | 3,009.96 | TODO | TODO | 45.11 | TODO | TODO |
-| 8,192 | 3,042.78 | 1,013 | +200.4% | 45.25 | 26.4 | +71.4% |
-| 12,288 | 2,994.55 | TODO | TODO | 45.06 | TODO | TODO |
-| 16,384 | 3,039.78 | TODO | TODO | 45.26 | TODO | TODO |
-| 32,768 | 3,054.24 | 705 | +333.2% | 44.96 | 24.3 | +85.0% |
-| 65,536 | 2,801.76 | TODO | TODO | 44.96 | TODO | TODO |
-| 131,072 | 2,678.24 | TODO | TODO | 44.48 | TODO | TODO |
-| 262,144 | 2,392.55 | TODO | TODO | 43.12 | TODO | TODO |
-| 524,288 | 2,193.05 | TODO | TODO | 42.13 | TODO | TODO |
-| 1,000,000 | 1,729.15 | TODO | TODO | 39.63 | TODO | TODO |
+| 4,096 | 3,291.55 | TODO | TODO | 49.04 | TODO | TODO |
+| 8,192 | 3,262.11 | 1,013 | +222.0% | 49.96 | 26.4 | +89.2% |
+| 12,288 | 3,283.60 | TODO | TODO | 49.10 | TODO | TODO |
+| 16,384 | 3,206.68 | TODO | TODO | 49.88 | TODO | TODO |
+| 32,768 | 3,278.43 | 705 | +365.0% | 49.51 | 24.3 | +103.7% |
+| 65,536 | 2,873.58 | TODO | TODO | 49.70 | TODO | TODO |
+| 131,072 | 2,831.44 | TODO | TODO | 48.42 | TODO | TODO |
+| 262,144 | 2,611.35 | TODO | TODO | 47.86 | TODO | TODO |
+| 524,288 | 2,315.19 | TODO | TODO | 46.45 | TODO | TODO |
+| 1,000,000 | 1,847.63 | TODO | TODO | 43.34 | TODO | TODO |
 <!-- /bench -->
 
 Gufo with the built-in MTP head:
@@ -111,8 +178,8 @@ AR, Q4 MTP and Flash-Next; Q4 pp 3582/3584 → 3577/3569, tg 58.0/59.2 →
 ## Gorgon Halo (`gfx1151`, Radeon 8065S)
 
 These tables come from a Gorgon Halo host: Ryzen AI Max+ PRO 495, Radeon
-8065S, about 187 GiB of unified memory, with the same Gufo build and workload
-as the Strix Halo rows above (`f87cc9d2`, December 18, 2026). llama.cpp was
+8065S, about 187 GiB of unified memory, with the same workload as the
+Strix Halo rows above on an earlier Gufo build (`f87cc9d2`, December 18, 2026). llama.cpp was
 not run on this platform; its cells and the gain cells read `TODO`.
 
 ### UD-Q4_K_XL, single user, autoregressive

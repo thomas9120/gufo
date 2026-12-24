@@ -131,6 +131,7 @@ pub const GUFO_GENERATION_TRACK_SPANS: u32 = 8;
 pub const GUFO_GENERATION_BUFFERED: u32 = 16;
 pub const GUFO_GENERATION_REASONING_REPEATS: u32 = 32;
 pub const GUFO_GENERATION_UNTYPED_VALUES: u32 = 64;
+pub const GUFO_GENERATION_UNENFORCED_VALUES: u32 = 128;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -250,7 +251,8 @@ unsafe fn decode(raw: &GufoGenerationConfig) -> Result<Config, Error> {
         | GUFO_GENERATION_TRACK_SPANS
         | GUFO_GENERATION_BUFFERED
         | GUFO_GENERATION_REASONING_REPEATS
-        | GUFO_GENERATION_UNTYPED_VALUES;
+        | GUFO_GENERATION_UNTYPED_VALUES
+        | GUFO_GENERATION_UNENFORCED_VALUES;
     if raw.flags & !known != 0 {
         return Err(Error::Internal);
     }
@@ -265,6 +267,7 @@ unsafe fn decode(raw: &GufoGenerationConfig) -> Result<Config, Error> {
                 native: raw.flags & GUFO_GENERATION_NATIVE != 0,
                 dialect: raw.flags & GUFO_GENERATION_DIALECT != 0,
                 untyped_values: raw.flags & GUFO_GENERATION_UNTYPED_VALUES != 0,
+                unenforced_values: raw.flags & GUFO_GENERATION_UNENFORCED_VALUES != 0,
                 reasoning_separator: copy_bytes(raw.reasoning_separator)?,
                 qwen_open: copy_bytes(raw.qwen_open)?,
                 envelope: Envelope {
@@ -603,6 +606,60 @@ pub struct GufoGeneration {
     host: CHost,
 }
 
+impl GufoGeneration {
+    /// The parser of one reply.
+    ///
+    /// # Safety
+    /// `raw` is valid as the header documents, during this call; its
+    /// callbacks and context stay callable until the value is dropped.
+    #[allow(unsafe_code)]
+    pub unsafe fn from_config(raw: &GufoGenerationConfig) -> Result<Self, Error> {
+        // SAFETY: the caller's config is valid during this call.
+        let config = unsafe { decode(raw) }?;
+        Ok(Self { stream: Stream::new(config), host: CHost::new(raw) })
+    }
+
+    pub fn feed(&mut self, bytes: &[u8], sink: &mut dyn Sink) -> Result<(), Error> {
+        self.stream.feed(bytes, &mut self.host, sink)
+    }
+
+    pub fn finish(
+        &mut self,
+        enforce_required: bool,
+        interrupted: bool,
+        sink: &mut dyn Sink,
+    ) -> Result<(), Error> {
+        self.stream.finish(enforce_required, interrupted, &mut self.host, sink)
+    }
+}
+
+/// Parses a whole reply and reports only the final events.
+///
+/// # Safety
+/// As for `GufoGeneration::from_config`, during this call.
+#[allow(unsafe_code)]
+pub unsafe fn parse_whole(
+    raw: &GufoGenerationConfig,
+    bytes: &[u8],
+    enforce_required: bool,
+    sink: &mut dyn Sink,
+) -> Result<(), Error> {
+    // SAFETY: the caller's config is valid during this call.
+    let config = unsafe { decode(raw) }?;
+    let mut decoded = Vec::new();
+    Decoder::default().push(bytes, true, &mut decoded)?;
+    let parsed = parse(
+        &decoded,
+        &config,
+        enforce_required,
+        false,
+        config.track_spans,
+        &mut QuoteTracker::default(),
+        &mut CHost::new(raw),
+    )?;
+    emit_final(&parsed, sink)
+}
+
 /// Makes a streaming handle for `config` in `*handle`, or stores null and
 /// fails.
 ///
@@ -730,23 +787,8 @@ pub unsafe extern "C" fn gufo_generation_parse(
         // SAFETY: the caller guarantees `len` readable bytes.
         let bytes = unsafe { gufo_ffi::input(bytes, len) }?;
         let mut sink = CSink { event, context };
-        let result = (|| {
-            // SAFETY: the config's pointers are valid during this call.
-            let config = unsafe { decode(raw) }?;
-            let mut host = CHost::new(raw);
-            let mut decoded = Vec::new();
-            Decoder::default().push(bytes, true, &mut decoded)?;
-            let parsed = parse(
-                &decoded,
-                &config,
-                enforce_required != 0,
-                false,
-                config.track_spans,
-                &mut QuoteTracker::default(),
-                &mut host,
-            )?;
-            emit_final(&parsed, &mut sink)
-        })();
+        // SAFETY: the config is valid during this call.
+        let result = unsafe { parse_whole(raw, bytes, enforce_required != 0, &mut sink) };
         Some(status(result, &mut sink))
     })
 }

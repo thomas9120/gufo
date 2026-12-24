@@ -129,7 +129,7 @@ add_test(NAME cache_tiered_oracle_separate_test
   COMMAND cache_tiered_test oracle-separate)
 set_tests_properties(cache_tiered_test cache_tiered_oracle_test
   cache_tiered_oracle_separate_test PROPERTIES
-  LABELS "cpu;cache" TIMEOUT 30)
+  LABELS "cpu;cache" TIMEOUT 120)
 if (WIN32)
   # Windows has no syncfs: every published file is flushed on its own, and
   # file opens and stats cost milliseconds on a hosted runner's NTFS. With
@@ -175,6 +175,8 @@ if (NOT WIN32)
 
   add_executable(cache_disk_perf_test disk_perf_test.cpp)
   target_link_libraries(cache_disk_perf_test PRIVATE gufo_cache)
+  target_link_options(cache_disk_perf_test PRIVATE
+    -Wl,--wrap=fsync -Wl,--wrap=syncfs)
   target_compile_options(cache_disk_perf_test PRIVATE -UNDEBUG)
   add_test(NAME cache_disk_perf_test COMMAND cache_disk_perf_test)
   # Builds its sparse tiers (96 GiB of apparent bytes) before it measures

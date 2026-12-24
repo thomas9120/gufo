@@ -88,12 +88,13 @@ Before declaring bring-up complete:
    - Add the model to `extensions.lock` (when shipped in core).
    - Add a `tools/ci/review-checks.json` entry naming what reviewers must verify when `src/models/<model>/` changes.
    - Add functional/Devlab fragments (`tests/functional/`) and keep heavy weight-backed GPU tests in slow/release groups so routine PR CI stays fast.
-   - Run `python3 tools/ci/generate-infrastructure.py --write` to update `cmake/Checks.cmake`, `tools/ci/check-format.py`, `tools/ci/check-docs.py`, `docs/models/README.md`, `tests/functional/devlab.json`, and `tests/functional/impact.json`.
+   - Run `python3 tools/ci/generate-infrastructure.py --write` to update `tools/ci/check-format.py`, `tools/ci/check-docs.py`, `docs/models/README.md`, `tests/functional/devlab.json`, and `tests/functional/impact.json`.
 3. **Run all repository gates before opening the PR:**
 
 ```sh
 python3 tools/ci/generate-infrastructure.py --check
 python3 tools/ci/check-source-layout.py
+python3 tools/ci/check-devlab-rules.py  # every tracked file, so track new ones first
 python3 tools/ci/check-extension-isolation.py --fail-on-layer-rules
 python3 tools/ci/check-extension-api.py
 python3 tools/ci/check-dependencies.py

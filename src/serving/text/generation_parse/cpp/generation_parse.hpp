@@ -15,6 +15,7 @@
 #include "src/serving/text/text_generation_backend.hpp"
 
 struct GufoGeneration;
+struct GufoGenerationConfig;
 
 namespace gufo::server {
 
@@ -33,6 +34,10 @@ struct GenerationMarkup {
   /// The model writes Qwen values without framing newlines, so every byte of
   /// a value is data (ScanQwenToolCall's `verbatim_values`).
   bool qwen_verbatim_values{false};
+  /// No grammar held the arguments to their schemas
+  /// (TextModelRunner::EnforcesToolArguments), so a value that fits none of
+  /// its declared types is kept as written instead of rejecting the call.
+  bool unenforced_values{false};
   /// A native grammar frames arguments before a value completes, so partial
   /// calls stream.
   bool native{false};
@@ -40,8 +45,8 @@ struct GenerationMarkup {
   std::string_view reasoning_separator{"\r\n"};
 };
 
-/// The markup of the dialect the request admitted; the endpoints
-/// (openai_chat.cpp) define it.
+/// The markup of the dialect the request admitted, from
+/// `serving/api/generation_host.cpp`.
 GenerationMarkup SelectGenerationMarkup(const std::optional<std::string>& id);
 
 /// What one response is parsed with. `tools` must outlive the parser.
@@ -107,6 +112,23 @@ public:
 private:
   std::unique_ptr<Host> host_;
   GufoGeneration* handle_{nullptr};
+};
+
+/// The parser's config for a caller in Rust, with what its callbacks need.
+/// `setup.tools` and the markup's spans must outlive it.
+class GenerationParse {
+public:
+  explicit GenerationParse(const GenerationSetup& setup);
+  ~GenerationParse();
+  GenerationParse(const GenerationParse&) = delete;
+  GenerationParse& operator=(const GenerationParse&) = delete;
+
+  [[nodiscard]] const GufoGenerationConfig& config() const;
+  /// Throws what stopped a callback, if anything did.
+  void Rethrow() const;
+
+private:
+  std::unique_ptr<GenerationStream::Host> host_;
 };
 
 struct GeneratedCall {

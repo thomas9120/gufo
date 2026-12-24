@@ -8,14 +8,14 @@ type.
 ## Versions
 
 The API has its own version, `0.MINOR.REVISION`, separate from Gufo's. As of
-November 2026 it is in the 0.2 series; `gufo diagnose --section extensions`
+December 2026 it is in the 0.3 series; `gufo diagnose --section extensions`
 prints the exact version.
 
-- A **revision** only adds things. An extension built for 0.2.10 builds against
-  any later 0.2 revision.
+- A **revision** only adds things. An extension built for 0.3.10 builds against
+  any later 0.3 revision.
 - A **minor** bump may break extensions. The minor in your `api_version` must
-  equal the host's, so `">= 0.1.12"` doesn't build against 0.2. An optional
-  exclusive bound in that series, `">= 0.1.12, < 0.1.20"`, refuses later hosts.
+  equal the host's, so `">= 0.2.12"` doesn't build against 0.3. An optional
+  exclusive bound in that series, `">= 0.3.12, < 0.3.20"`, refuses later hosts.
 - Headers under `include/gufo/ext/experimental/` and `families/`, and what only
   they include, carry no promise and change without a record; check them when
   you update. Family headers reach no model and models no other model; a model
@@ -88,18 +88,18 @@ a pass ending at that position leaves.
 ## Scheduling beside decoders
 
 Every text runner declares a `TextSchedulingProfile` in
-`TextRunnerDescriptor::scheduling` (header `gufo/ext/scheduling.hpp`); Gufo
-refuses to load one that leaves a field at zero. While other sessions decode,
-Gufo bounds each prompt pass with it so they don't wait for all of it:
+`TextRunnerDescriptor::scheduling` (`gufo/ext/scheduling.hpp`). It bounds each
+prompt pass while other sessions decode. The first three fields are required:
 
-- `pass_tokens` is the width Gufo uses for a prompt beside decoders, normally
-  the model's own prefill pass. A prompt running alone gets it too while
-  another session is free, so an arrival waits for at most one such pass; with
-  every session taken it isn't bounded.
+- `pass_tokens` is the width beside decoders, normally the model's own prefill
+  pass. A prompt alone gets it too while another session is free, so an arrival
+  waits for one such pass; with every session taken it isn't bounded.
 - `max_layer_groups` is how many layer groups one such pass may be split into.
   One runs every pass unsplit, so decoders wait for the whole pass.
 - `max_yield_decode_width` is how many sessions one decode step between groups
   may batch. Declare only what the loaded mode can run inside a yield.
+- `shared_pass_tokens` shortens a pass beside decoders, for a runner that
+  cannot split it by layers. Zero, the default, keeps `pass_tokens`.
 
 Choose the groups from the time of a full pass:
 
@@ -111,7 +111,7 @@ Choose the groups from the time of a full pass:
 
 To split, before such a pass Gufo calls `SetPrefillYield(groups, yield)` on the
 prompt's state. `groups` comes from the measured time of the pass, capped at
-`max_layer_groups` and at one group per 512 tokens.
+`max_layer_groups` and, above 512 tokens, at one group per 512 tokens.
 
 - Split the pass into about that many groups of similar **duration**, not layer
   count, with a boundary right after any wait such as an input read. Between
@@ -246,5 +246,5 @@ To compile your own designs, the dev shell has the IRON toolchain
 checks the device.
 
 The header has no XRT types, so your extension builds without XRT headers;
-Gufo links XRT itself. On a machine without an NPU, `Device::Open` throws
+Gufo loads XRT itself. On a machine without an NPU, `Device::Open` throws
 `npu::Error`. Call `ProbeDevices()` before you register an NPU path.

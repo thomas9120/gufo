@@ -73,6 +73,14 @@ set_tests_properties(qwen4exp.dflash2_metadata PROPERTIES
   LABELS "qwen4exp;families;qwen;cpu")
 add_dependencies(qwen4exp_tests qwen4exp_dflash2_metadata_test)
 
+add_executable(qwen4exp_screened_row_test screened_row_test.cpp)
+target_include_directories(qwen4exp_screened_row_test PRIVATE ${PROJECT_SOURCE_DIR})
+target_link_libraries(qwen4exp_screened_row_test PRIVATE gufo_qwen_qwen4exp_engine_host)
+add_test(NAME qwen4exp.screened_row COMMAND qwen4exp_screened_row_test)
+set_tests_properties(qwen4exp.screened_row PROPERTIES
+  LABELS "qwen4exp;families;qwen;cpu")
+add_dependencies(qwen4exp_tests qwen4exp_screened_row_test)
+
 add_executable(qwen4exp_dflash2_policy_test dflash2_policy_test.cpp)
 target_include_directories(qwen4exp_dflash2_policy_test PRIVATE ${PROJECT_SOURCE_DIR})
 target_link_libraries(qwen4exp_dflash2_policy_test PRIVATE gufo_qwen_qwen4exp_engine_host)
@@ -166,6 +174,14 @@ add_test(NAME qwen4exp.head_screen COMMAND qwen4exp_head_screen_test)
 set_tests_properties(qwen4exp.head_screen PROPERTIES
   LABELS "qwen4exp;families;qwen;hip;gpu;rdna35;qwen4exp-kernels")
 add_dependencies(qwen4exp_tests qwen4exp_head_screen_test)
+
+add_executable(qwen4exp_q6k_head_screen_test q6k_head_screen_test.cpp)
+target_include_directories(qwen4exp_q6k_head_screen_test PRIVATE ${PROJECT_SOURCE_DIR})
+target_link_libraries(qwen4exp_q6k_head_screen_test PRIVATE qwen4exp_test_hip)
+add_test(NAME qwen4exp.q6k_head_screen COMMAND qwen4exp_q6k_head_screen_test)
+set_tests_properties(qwen4exp.q6k_head_screen PROPERTIES
+  LABELS "qwen4exp;families;qwen;hip;gpu;rdna35;qwen4exp-kernels")
+add_dependencies(qwen4exp_tests qwen4exp_q6k_head_screen_test)
 
 add_executable(qwen4exp_blaslt_ops_test blaslt_ops_test.cpp)
 target_include_directories(qwen4exp_blaslt_ops_test PRIVATE ${PROJECT_SOURCE_DIR})
@@ -305,6 +321,14 @@ add_test(NAME qwen4exp.invalid_expert_routing
   COMMAND qwen4exp_wide_verification_test --invalid-router-only)
 set_tests_properties(qwen4exp.invalid_expert_routing PROPERTIES
   LABELS "qwen4exp;families;qwen;hip;gpu;rdna35;qwen4exp-kernels")
+# Expert rows with a down view (640, 512) and without: a Flash-Next TP=2 rank
+# holds 320; 256 only checks another width.
+foreach(rows 640 512 320 256)
+  add_test(NAME qwen4exp.decode_expert_rows_${rows}
+    COMMAND qwen4exp_wide_verification_test --expert-rows=${rows})
+  set_tests_properties(qwen4exp.decode_expert_rows_${rows} PROPERTIES
+    LABELS "qwen4exp;families;qwen;hip;gpu;rdna35;qwen4exp-kernels")
+endforeach()
 # The rope phase and RMS checks compare against the scalar CPU oracle.
 target_link_libraries(qwen4exp_attention_ops_test PRIVATE
   gufo_qwen_qwen4exp_reference)

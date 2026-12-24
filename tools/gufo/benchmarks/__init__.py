@@ -66,6 +66,7 @@ from .core import (
     suite_modes,
     suite_platforms,
     suite_renames,
+    table_platform,
     todo_required_suites,
     unit_factor,
     upgrade,
@@ -75,6 +76,7 @@ from .core import (
     write,
 )
 from .render import gain, marker_ids, marker_platform, missing_platform_markers, render_document, render_suite
+from .samples import SAMPLES_SCHEMA, samples_problems
 
 __all__ = [
     "CODE_PATHSPEC",
@@ -134,12 +136,15 @@ __all__ = [
     "required_suites",
     "peak_memory_range",
     "result_platform",
+    "SAMPLES_SCHEMA",
+    "samples_problems",
     "schema_path",
     "split_drafters",
     "split_evidence",
     "suite_modes",
     "suite_platforms",
     "suite_renames",
+    "table_platform",
     "todo_required_suites",
     "unit_factor",
     "upgrade",

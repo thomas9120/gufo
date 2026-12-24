@@ -488,6 +488,7 @@ public:
     if (stopping_.exchange(true)) {
       return;
     }
+    (void)socket_->Drain(kTpDrainTimeout);
     socket_->Shutdown();
     if (reader_.joinable()) {
       reader_.join();
@@ -901,6 +902,9 @@ public:
   }
   [[nodiscard]] cache::Identity CompatibilityIdentity() const override {
     return identity_;
+  }
+  [[nodiscard]] std::optional<std::string> DeviceArch() const override {
+    return inner_->DeviceArch();
   }
   [[nodiscard]] std::unique_ptr<cache::Slot> CreateSlot(
       cache::MutationGuard& guard) override {
@@ -1568,6 +1572,10 @@ std::string TpMirroredRunner::ToolDialectId() const {
   return inner_->ToolDialectId();
 }
 
+bool TpMirroredRunner::EnforcesToolArguments(const ChatRequest& request) const {
+  return inner_->EnforcesToolArguments(request);
+}
+
 TextModelRunner::ReasoningTags TpMirroredRunner::ReasoningBudgetTags() const {
   return inner_->ReasoningBudgetTags();
 }
@@ -2103,6 +2111,11 @@ TextDecodeStep TpMirroredRunner::DecodeStep(
     return TextModelRunner::DecodeStep(state, max_tokens, sampler);
   }
   const auto draw = sampler.SaveDrawState();
+  // Asked before the send, as in DecodeBatch: it takes mutex_, which a cache
+  // capture holds while it waits for a channel slot. Once rank 1 has the
+  // decode it frees no slot until this rank joins the forward, so taking the
+  // lock in between can deadlock the pair.
+  const bool constraint_shared = ConstraintShared(state, sampler);
   const auto sent = Send(
       mirrored.id(), {.op = TpInstructionOp::kDecode,
                       .state = mirrored.id(),
@@ -2112,7 +2125,7 @@ TextDecodeStep TpMirroredRunner::DecodeStep(
                       .drafts = ToWire(std::size_t{*plan} + 1, "draft count")});
   TextDecodeStep step;
   try {
-    CallScope scope(*this, sent.index, ConstraintShared(state, sampler));
+    CallScope scope(*this, sent.index, constraint_shared);
     step = scope.Run([&] {
       return tp_->DecodeStepPlanned(mirrored.inner(), count, sampler, *plan);
     });
@@ -2250,6 +2263,7 @@ std::vector<TextDecodeStep> TpMirroredRunner::DecodeOneTokenBatch(
       auto& step = steps[index];
       step.stop = selection.stop;
       if (selection.stop) {
+        step.stop_token = selection.token;
         step.terminal_logprobs = std::move(selection.logprobs);
         continue;
       }

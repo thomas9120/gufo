@@ -429,7 +429,6 @@ inline std::vector<std::string> LogLines(const std::string& log,
       lines.push_back(line);
   return lines;
 }
-}  // namespace
 
 // A runner whose capture allocations or streams can be refused on demand, to
 // reach each refusal site.
@@ -454,6 +453,8 @@ public:
     resources->committed_backing_bytes = [] { return std::size_t{4096}; };
     // Part of it given back to the host, below a capacity of 8192 bytes.
     resources->surrendered_backing_bytes = [] { return std::size_t{1024}; };
+    // Part of it borrowed by sessions.
+    resources->lent_backing_bytes = [] { return std::size_t{2048}; };
     resources->backing_capacity_bytes = [] { return std::size_t{8192}; };
     resources->backing_limit = [this]() -> const char* {
       return refuse_allocations ? "host_reserve" : nullptr;
@@ -461,6 +462,7 @@ public:
     return resources;
   }
 };
+
 // Process-wide outstanding session state for one test: removes it and
 // restores the lending flag when the scope ends.
 class OutstandingStateScope final {
@@ -487,3 +489,4 @@ private:
   std::size_t bytes_;
   bool lending_;
 };
+}  // namespace

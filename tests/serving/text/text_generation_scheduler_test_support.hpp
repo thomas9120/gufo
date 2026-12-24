@@ -34,7 +34,6 @@
 #include <utility>
 #include <vector>
 
-#include "src/cli/runner_cli.hpp"
 #include "src/formats/json/cpp/json.hpp"
 #include "src/platform/crypto/sha256.hpp"
 #include "src/platform/os/env.hpp"
@@ -46,7 +45,6 @@
 #include "src/runtime/mem/account.hpp"
 #include "src/runtime/mem/ledger.hpp"
 #include "src/runtime/model/prompt_too_long.hpp"
-#include "src/serving/api/api_routes.hpp"
 #include "src/serving/text/decode_round.hpp"
 #include "src/serving/text/generation_metrics.hpp"
 #include "src/serving/text/inference_backend.hpp"
@@ -56,6 +54,7 @@
 #include "tests/serving/api/http_server_test_support.hpp"
 #include "tests/serving/metrics/metrics_values.hpp"
 #include "tests/serving/text/fake_cache_resources.hpp"
+#include "tests/support/http_server.hpp"
 namespace {
 
 using gufo::server::ChatRequest;
@@ -103,6 +102,9 @@ struct Event {
 };
 
 struct FakeControl {
+  /// UnsupportedReason refuses a response_format, a reasoning budget, min_p
+  /// and penalties.
+  bool refuses_controls{false};
   gufo::sampling::TextModelPreset sampling_preset{
       gufo::sampling::TextModelPreset::kUnspecified};
   std::optional<gufo::sampling::TextSamplingDefaults> sampling_defaults;
@@ -409,6 +411,17 @@ public:
   explicit FakeRunner(std::shared_ptr<FakeControl> control)
       : control_(std::move(control)) {}
 
+  [[nodiscard]] std::string UnsupportedReason(
+      const gufo::ext::ChatRequest& request,
+      const gufo::sampling::SamplingConfig& sampling) const override {
+    return control_->refuses_controls &&
+                   (request.response_format != nullptr ||
+                    request.reasoning.budget_tokens || sampling.min_p > 0.0F ||
+                    sampling.penalties_enabled())
+               ? "no such control"
+               : "";
+  }
+
   [[nodiscard]] TextRunnerDescriptor Descriptor() const override {
     return {
         .model_id = "scheduler-fake",
@@ -643,15 +656,15 @@ public:
                                    {*fake.frontier, -0.25}, {}})
                              : std::nullopt;
     if (control_->stop_after && fake.decode_count >= *control_->stop_after)
-      return {.stop = true, .logprobs = probabilities};
+      return {.stop = true, .token = 77, .logprobs = probabilities};
     if (control_->eos_after && fake.decode_count >= *control_->eos_after &&
         fake.stop_at_eos())
-      return {.stop = true};
+      return {.stop = true, .token = 77};
     if (!control_->output_pieces.empty()) {
       const auto index =
           static_cast<std::size_t>(*fake.frontier - fake.label * 100);
       if (index >= control_->output_pieces.size())
-        return {.stop = true};
+        return {.stop = true, .token = 77};
       return {.token = *fake.frontier,
               .piece = control_->output_pieces[index],
               .logprobs = probabilities};
@@ -747,8 +760,7 @@ public:
     if (!fake.frontier.has_value()) {
       throw std::logic_error("scheduler fake has no multi-token frontier");
     }
-    if (!control_->multi_token_decode &&
-        (!sampler.HasConstraint() || sampler.config().uses_random_sampling()))
+    if (!control_->multi_token_decode && !sampler.HasConstraint())
       throw std::logic_error(
           "host sent an unconstrained request to DecodeStep");
     const std::size_t count = std::min<std::size_t>(max_tokens, 3);
@@ -758,6 +770,7 @@ public:
       auto selection = SelectNext(state, sampler);
       if (selection.stop) {
         step.stop = true;
+        step.stop_token = selection.token;
         step.terminal_logprobs = selection.logprobs;
         break;
       }
@@ -833,8 +846,7 @@ private:
   mutable std::unordered_map<std::uint64_t, FakeFrontier> frontiers_;
 };
 
-class AdapterRunner final : public FakeRunner,
-                            public gufo::ext::TextLoraCapability {
+class AdapterRunner : public FakeRunner, public gufo::ext::TextLoraCapability {
 public:
   using FakeRunner::FakeRunner;
   gufo::ext::TextLoraCapability* TextLora() override { return this; }

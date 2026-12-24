@@ -42,8 +42,9 @@ class ImpactTest(unittest.TestCase):
             impact.validate(self.manifest, [*names, "new-suite"])
 
     def test_private_continuation_overrides_runtime_scope(self):
-        result = impact.plan(self.manifest, ["src/models/qwen38_flash_next/continuation_adapter.cpp"])
-        self.assertEqual(result["paths"][0]["rules"], ["flash-next-continuation"])
+        result = impact.plan(self.manifest, ["src/families/qwen/qwen4exp_engine/continuation_adapter.cpp"],
+                             ["flash-next-q4"])
+        self.assertEqual(result["paths"][0]["rules"], ["flash-next-continuation", "qwen4-35b-a3b-continuation"])
         self.assertEqual({row["profile"] for row in result["selected"]},
                          {"flash-next-q4/off", "flash-next-q4/dflash2"})
         names = {row["suite"] for row in result["selected"]}
@@ -116,8 +117,8 @@ class ImpactTest(unittest.TestCase):
 
     def test_pr_tier_defers_release_suites_unless_escalated(self):
         dflash2 = ["flash-next-q4/dflash2"]
-        full = impact.plan(self.manifest, ["src/serving/api/openai_chat.cpp"], dflash2)
-        pr = impact.plan(self.manifest, ["src/serving/api/openai_chat.cpp"], dflash2, "pr")
+        full = impact.plan(self.manifest, ["src/serving/api/router/src/chat.rs"], dflash2)
+        pr = impact.plan(self.manifest, ["src/serving/api/router/src/chat.rs"], dflash2, "pr")
         self.assertEqual((full["tier"], pr["tier"]), ("full", "pr"))
         self.assertFalse(full["release_only"])
         deferred = {row["suite"] for row in pr["release_only"]}
@@ -145,7 +146,7 @@ class ImpactTest(unittest.TestCase):
             impact.validate(broken, impact.suite_names(HERE / "suites.py"))
 
     def test_executor_reports_the_plan_tier(self):
-        plan = impact.plan(self.manifest, ["src/serving/api/openai_chat.cpp"],
+        plan = impact.plan(self.manifest, ["src/serving/api/router/src/chat.rs"],
                            ["flash-next-q4/dflash2"], "pr")
         with tempfile.TemporaryDirectory() as directory, patch.dict("os.environ", {}, clear=True):
             output = Path(directory) / "results"

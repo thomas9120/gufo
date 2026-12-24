@@ -81,7 +81,7 @@ Executor::Scratch Executor::RowScratch(const Scratch& b, std::uint32_t offset,
   if (s.res16 != nullptr)
     s.res16 += r * c.HcDim();
   s.xn += r * c.HcDim();
-  s.xn_half += r * c.HcDim();
+  s.xn_half += r * XnHalfStride();
   s.lo += r * c.hc_low_rank;
   s.hc_gate += r * c.HcDim();
   s.mixed += r * c.hidden_size;
@@ -321,7 +321,7 @@ bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
   if (items.size() == 1) {
     const auto& item = items.front();
     return MtpForward(*item.session, item.tokens, item.hidden_row,
-                      {.kv_only = item.kv_only}, error);
+                      {.kv_only = item.kv_only, .batch_member = true}, error);
   }
   for (const auto& item : items) {
     auto& session = *item.session;
@@ -677,17 +677,11 @@ bool Executor::MtpHeads(std::span<const MtpHeadItem> items,
                                        (slot[i] - subset_rows) * vocab;
   };
   const Scratch base = s_;
-  // Rows that only want a greedy token read the prefix through its two-bit
-  // sketch, as one-session drafts do (DraftLogits).
-  bool greedy_subset = subset_rows != 0;
-  for (std::uint32_t i = 0; i < n; ++i)
-    if (slot[i] < subset_rows && (items[i].output.candidates != nullptr ||
-                                  items[i].output.token == nullptr))
-      greedy_subset = false;
+  // The prefix is read through its two-bit sketch, as one-session drafts
+  // read it (DraftLogits): a request proposes the same tokens in any batch.
   const auto prefix_logits = [&](float* staged) {
     bool sketched = false;
-    if (greedy_subset &&
-        !DraftSketchLogits(base.mixed, subset_rows, staged, &sketched, error))
+    if (!DraftSketchLogits(base.mixed, subset_rows, staged, &sketched, error))
       return false;
     return sketched ||
            DenseBatch(prefix_head, base.mixed, staged, subset_rows, error);
@@ -735,40 +729,18 @@ bool Executor::MtpHeads(std::span<const MtpHeadItem> items,
     for (std::uint32_t i = 0; i < n; ++i) {
       if (!items[i].session->CheckCancellation(nullptr))
         continue;
-      const auto rows = rows_of(i);
-      const std::int32_t* table =
-          slot[i] < subset_rows ? items[i].session->mtp_.draft_ids : nullptr;
-      const std::uint32_t table_rows = items[i].session->mtp_.draft_table_rows;
-      const auto count = std::min<std::size_t>(rows, kMtpCandidates);
-      if (items[i].output.candidates == nullptr) {
-        // The token and its confidence (float bits) land in ids[0..1].
-        Argmax(logits_of(i), s_.mtp_argmax, s_.mtp_token, 1, rows, stream_);
-        ArgmaxConfidence(logits_of(i), s_.mtp_token, rows, stream_);
-        if (table != nullptr)
-          RemapDraftIds(reinterpret_cast<std::uint32_t*>(s_.mtp_token), 1,
-                        static_cast<std::uint32_t>(prefix), table, table_rows,
-                        stream_);
-        if (!Check(hipMemcpyAsync(batch_candidates_host_[i].ids.data(),
-                                  s_.mtp_token, 2 * sizeof(std::int32_t),
-                                  hipMemcpyDeviceToHost, stream_),
-                   error))
-          return false;
-        continue;
-      }
-      MtpTopCandidates(logits_of(i), s_.mtp_ids, s_.mtp_scratch_ids,
-                       s_.mtp_scores, rows, stream_);
-      if (table != nullptr)
-        RemapDraftIds(s_.mtp_ids, static_cast<std::uint32_t>(count),
-                      static_cast<std::uint32_t>(prefix), table, table_rows,
-                      stream_);
-      if (!Check(hipMemcpyAsync(batch_candidates_host_ + i, s_.mtp_ids,
-                                offsetof(MtpCandidateLogits, logits) +
-                                    count * sizeof(float),
-                                hipMemcpyDeviceToHost, stream_),
-                 error)) {
-        return false;
-      }
-      batch_candidates_host_[i].size = count;
+      const auto ids =
+          slot[i] < subset_rows ? DraftRows(*items[i].session) : DraftIds{};
+      // The token and its confidence (float bits) land in ids[0..1].
+      if (items[i].output.candidates == nullptr)
+        SelectDraftToken(logits_of(i), s_.mtp_argmax,
+                         reinterpret_cast<std::int32_t*>(
+                             batch_candidates_host_[i].ids.data()),
+                         rows_of(i), ids, stream_);
+      else
+        SelectDraftCandidates(logits_of(i), s_.mtp_scratch_ids,
+                              batch_candidates_host_ + i, rows_of(i), ids,
+                              stream_);
     }
     return true;
   };
@@ -969,6 +941,105 @@ bool Executor::GatedDenseBatch(const DeviceLayer& l, const float* x, float* out,
   return true;
 }
 
+bool Executor::SupportsMixedLora(const ext::TextLoraHandle& handle) const {
+  using T = core::GgmlType;
+  const auto* adapter = dynamic_cast<const hip::DeviceLoraAdapter*>(&handle);
+  const auto& c = config();
+  if (!options_.mixed_lora || !halo_wave32_ || !has_mtp() || dflash2() ||
+      dynamic_yarn_ || c.MatchGeometry() != kQwen4_35B_A3BGeometry ||
+      !adapter || adapter->pairs.empty() || !adapter->steers.empty())
+    return false;
+
+  // UD-Q4_K_XL with the Q8_0 MTP head. In particular every routed
+  // projection must keep the original token/slot order at full batch width.
+  const auto& draft = model_->mtp();
+  if (draft.ffn_gate_exps.type != T::kQ8_0 ||
+      draft.ffn_up_exps.type != T::kQ8_0 ||
+      draft.ffn_down_exps.type != T::kQ8_0)
+    return false;
+  bool q4 = false;
+  for (const auto& l : model_->layers()) {
+    const auto gate = l.ffn_gate_exps.type;
+    const auto down = l.ffn_down_exps.type;
+    if ((l.linear ? l.ssm_out : l.attn_out).type != T::kQ8_0 ||
+        l.shexp_gate.type != T::kQ8_0 || l.shexp_up.type != T::kQ8_0 ||
+        l.shexp_down.type != T::kQ8_0 ||
+        (gate != T::kQ4_K && gate != T::kQ5_K) || l.ffn_up_exps.type != gate ||
+        (down != T::kQ5_K && down != T::kQ6_K))
+      return false;
+    q4 |= gate == T::kQ4_K;
+  }
+  std::array<unsigned, kQwen4_35B_A3BGeometry.layers> seen{};
+  for (const auto& p : adapter->pairs) {
+    if (p.site >= OutputLoraSite(c.num_layers) || p.rank != 2 || !p.a.half ||
+        !p.b.half)
+      return false;
+    const auto i = p.site / kLoraSlots, slot = p.site % kLoraSlots;
+    if (slot > kLoraRoutedDown || (seen[i] & (1U << slot)))
+      return false;
+    seen[i] |= 1U << slot;
+    const auto& l = model_->layers()[i];
+    const auto& w = slot == kLoraMixerOut ? (l.linear ? l.ssm_out : l.attn_out)
+                    : slot == kLoraSharedDown ? l.shexp_down
+                                              : l.ffn_down_exps;
+    if (p.inputs != w.cols || p.outputs != w.rows ||
+        w.experts != (slot == kLoraRoutedDown ? c.num_experts : 1))
+      return false;
+  }
+  return q4;
+}
+
+bool Executor::LoraBatch::Include(const Session& session) {
+  const auto* next = session.lora_.get();
+  const bool mix =
+      mixed || (!empty_ && !hip::DeviceLoraPlan::Compatible(plan, next));
+  const bool eligible =
+      can_mix_ && session.mtp_enabled() &&
+      session.VisionLayout().images.empty() &&
+      (!next || (next->selection->size() == 1 &&
+                 (!plan || plan->selection->front().handle ==
+                               next->selection->front().handle)));
+  // Check the upload once, when an exact cohort first becomes mixed.
+  const auto* adapted = plan ? plan : next;
+  if (mix &&
+      (!eligible || (!mixed && !session.owner_->SupportsMixedLora(
+                                   *adapted->selection->front().handle))))
+    return false;
+  plan = adapted;
+  mixed = mix;
+  can_mix_ = eligible;
+  empty_ = false;
+  return true;
+}
+
+void Executor::AddLoraRows(std::uint32_t site, const float* x, float* y,
+                           std::uint32_t rows,
+                           hip::LowRankRegime regime) const {
+  if (lora_runs_.empty())
+    return pass_lora_->Add(site, x, y, rows, regime, stream_);
+  for (const auto& run : lora_runs_) {
+    const auto& f = run.plan->sites[site].front().factor;
+    run.plan->Add(site, x + run.first * f.inputs, y + run.first * f.outputs,
+                  run.rows, hip::LowRankRegime::SmallRows, stream_);
+  }
+}
+
+// Mixed passes use Q4/Q5 gates. Each add sees the full packed batch,
+// with one expert ID per slot and weighting left to the epilogue.
+void Executor::AddLoraSlots(std::uint32_t site, const float* x, float* y,
+                            std::uint32_t slots, const int* ids) const {
+  if (lora_runs_.empty())
+    return pass_lora_->AddIndexed(site, x, y, slots, {ids, nullptr, nullptr},
+                                  stream_);
+  for (const auto& run : lora_runs_) {
+    const auto& f = run.plan->sites[site].front().factor;
+    const auto offset = run.first * config().num_experts_used;
+    run.plan->AddIndexed(site, x + offset * f.inputs, y + offset * f.outputs,
+                         run.rows * config().num_experts_used,
+                         {ids + offset, nullptr, nullptr}, stream_);
+  }
+}
+
 bool Executor::MoeBatch(const DeviceLayer& l, const float* x, float* out,
                         std::uint32_t rows, std::string* error) const {
   if (rows <= kDecodeRows)
@@ -1053,8 +1124,8 @@ bool Executor::MoeBatch(const DeviceLayer& l, const float* x, float* out,
     // The request LoRA's shared-down term runs on the shared expert's stream:
     // it reads and writes only the shared expert's rows.
     if (const auto site = LoraAt(l, kLoraSharedDown))
-      pass_lora_->Add(*site, base.shexp_up, base.shexp_out, rows,
-                      hip::LowRankRegime::SmallRows, stream_);
+      AddLoraRows(*site, base.shexp_up, base.shexp_out, rows,
+                  hip::LowRankRegime::SmallRows);
     // Under TP the peer's shared expert output is cleared on the same
     // stream, so the all-reduce adds rank 0's alone.
     if (!ClearPeerSharedExpert(l, base.shexp_out, rows, error)) {
@@ -1114,9 +1185,8 @@ bool Executor::MoeBatch(const DeviceLayer& l, const float* x, float* out,
     if (down_rc != 0)
       return Fail(error, "batched routed vector projection failed");
     if (const auto site = LoraAt(l, kLoraRoutedDown))
-      pass_lora_->AddIndexed(*site, base.gate_e, base.down_e,
-                             rows * c.num_experts_used,
-                             {base.ids, nullptr, nullptr}, stream_);
+      AddLoraSlots(*site, base.gate_e, base.down_e, rows * c.num_experts_used,
+                   base.ids);
     if (!JoinSide(error))
       return false;
     MoeEpilogue(base.down_e, base.weights, base.shexp_out,
@@ -1209,7 +1279,11 @@ bool Executor::ForwardWide(Session& session,
                            std::span<const std::int32_t> tokens,
                            std::string* error) const {
   const BatchItem item{&session, tokens, true};
-  return ForwardBatchImpl(std::span(&item, 1), true, error);
+  if (!ForwardBatchImpl(std::span(&item, 1), true, error))
+    return false;
+  // A cancelled pass stops between layers and still returns: its rows, K/V
+  // and recurrent state are incomplete, and the logits are an earlier pass's.
+  return !session.Cancelled() || Fail(error, "generation cancelled");
 }
 
 bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
@@ -1217,7 +1291,6 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
   selected_logits_ = nullptr;
   wide_rows_ = 0;
   screened_rows_ = 0;
-  screened_inputs_ = nullptr;
   lora_failed_rows_.clear();
   DropReadyQ8();
   const Config& c = config();
@@ -1231,17 +1304,16 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
   const bool batch_gdn =
       items.size() > 1 && c.ssm_head_dim == 128 && c.ssm_conv_kernel == 4;
   const bool chain_gdn = batch_gdn && !wide && lazy_rollback_;
-  // One pass applies one adapter plan. Refuse a mix before any pending
-  // recurrent rows are materialized.
-  const hip::DeviceLoraPlan* const plan =
-      items[0].session != nullptr ? items[0].session->lora_.get() : nullptr;
-  for (const auto& item : items)
-    if (item.session != nullptr &&
-        !hip::DeviceLoraPlan::Compatible(plan, item.session->lora_.get()))
-      return Fail(error, "decode batch mixes adapter selections");
+  LoraBatch lora;
   for (const auto& item : items) {
-    if (item.session == nullptr)
-      continue;
+    if (!item.session || item.session->owner_ != this)
+      return Fail(error, "invalid session in decode batch");
+    if (!lora.Include(*item.session))
+      return Fail(error, "decode batch mixes adapter selections");
+  }
+  const auto* plan = lora.plan;
+  for (const auto& item : items) {
+    item.session->screen_pass_ = 0;
     if (!MaterializeGdn(*item.session, error,
                         !chain_gdn || item.session->gdn_pending_ != 0))
       return false;
@@ -1256,8 +1328,7 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
   std::uint32_t max_tokens = 0;
   for (std::size_t i = 0; i < items.size(); ++i) {
     const auto& item = items[i];
-    if (item.session == nullptr || item.session->owner_ != this ||
-        item.tokens.empty() ||
+    if (item.tokens.empty() ||
         (wide ? item.tokens.size() > max_copy_rows() || !item.speculative
               : item.tokens.size() > kDecodeRows ||
                     item.tokens.size() > options_.max_speculative) ||
@@ -1295,6 +1366,16 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
   if (rows > scratch_rows_) {
     return Fail(error, "decode batch exceeds executor capacity");
   }
+  // Up to kScreenRows rows take the head's decode route, which screens
+  // (Forward's `screen`).
+  std::vector<ScreenItem> screens;
+  if (screen_scratch_ != nullptr && plan == nullptr && !wide &&
+      rows <= kScreenRows && !reduce_output_hook_)
+    for (const auto& item : items)
+      if (item.screen != nullptr &&
+          item.screen->rows.size() == item.tokens.size())
+        screens.push_back({item.session, item.screen});
+  const bool screen = screens.size() == items.size();
   if (!AnyActive(items))
     return true;
   for (const auto& item : items) {
@@ -1431,6 +1512,9 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
       }
     }
   }
+  // The rows' selections go up with the first session's control block.
+  if (screen && !PrepareScreen(screens, batch_controls_[0].screen, error))
+    return false;
   if (c.ple_layer >= 0) {
     if (ngram_ == nullptr ||
         !ngram_->StartRead(std::span(host_rows_).first(rows * c.ple_heads),
@@ -1523,6 +1607,11 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
       }
       ~BatchMixerRows() { executor->batch_mixer_rows_ = false; }
     } batch_mixer_rows{this};
+    struct ScreenScope {
+      const Executor* executor;
+      ~ScreenScope() { executor->screen_selections_ = nullptr; }
+    } screen_scope{this};
+    screen_selections_ = screen ? items[0].session->control_->screen : nullptr;
     for (std::size_t i = 0; i < items.size(); ++i) {
       if (!Check(hipMemcpyAsync(items[i].session->control_, batch_controls_ + i,
                                 sizeof(Session::Control), hipMemcpyHostToDevice,
@@ -1820,9 +1909,8 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
       }
       // Every lane's F32 mixer rows, including a cancelled lane's zeros.
       if (const auto site = LoraAt(l, kLoraMixerOut))
-        pass_lora_->Add(*site, l.linear ? base.gdn_out : base.ctx,
-                        base.block_out, rows, hip::LowRankRegime::SmallRows,
-                        stream_);
+        AddLoraRows(*site, l.linear ? base.gdn_out : base.ctx, base.block_out,
+                    rows, hip::LowRankRegime::SmallRows);
       SteerOutput(l, base.block_out, rows, false);
       if (reduce_output_hook_ && &l != &model_->mtp() &&
           !stages_->ReduceOutput(
@@ -1901,13 +1989,37 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
            (plan == nullptr || ReadLoraStatus(batch_logits_, rows, error));
   };
   const PassLora pass_lora{*this, plan};
-  std::optional<hip::DeviceLoraPlan::Submission> submission;
-  if (plan != nullptr)
-    submission.emplace(*plan, stream_);
+  std::array<LoraRun, kBatchSessions> runs{};
+  std::array<std::optional<hip::DeviceLoraPlan::Submission>, kBatchSessions>
+      submissions;
+  if (lora.mixed) {
+    // Bind only after packing. A rejected or cancelled chain still occupies
+    // all its proposed rows. Stock gaps separate even equal adapted runs.
+    unsigned n = 0;
+    for (unsigned i = 0; i < items.size(); ++i) {
+      const auto* p = items[i].session->lora_.get();
+      if (!p)
+        continue;
+      const auto count = static_cast<std::uint32_t>(items[i].tokens.size());
+      if (n && runs[n - 1].first + runs[n - 1].rows == offsets[i] &&
+          hip::DeviceLoraPlan::Compatible(runs[n - 1].plan, p)) {
+        runs[n - 1].rows += count;
+      } else {
+        submissions[n].emplace(*p, stream_);
+        runs[n++] = {p, offsets[i], count};
+      }
+    }
+    lora_runs_ = std::span(runs).first(n);
+  } else if (plan) {
+    submissions[0].emplace(*plan, stream_);
+  }
   bool ok = false;
   try {
     ok = body();
   } catch (...) {
+    // A shared-down launch can throw before MoeBatch records its join.
+    if (lora.mixed && side_stream_)
+      (void)hipStreamSynchronize(side_stream_);
     (void)hipStreamSynchronize(stream_);
     UseScratch(base);
     throw;
@@ -1920,8 +2032,11 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
   }
   if (plan != nullptr) {
     lora_failed_rows_.resize(rows);
-    for (std::uint32_t r = 0; r < rows; ++r)
-      lora_failed_rows_[r] = tokens_host_[r] != 0;
+    for (std::size_t i = 0; i < items.size(); ++i)
+      if (items[i].session->lora_)
+        for (std::size_t r = offsets[i];
+             r < offsets[i] + items[i].tokens.size(); ++r)
+          lora_failed_rows_[r] = tokens_host_[r] != 0;
     // A wide verification belongs to one session.
     if (wide &&
         std::ranges::find(lora_failed_rows_, true) != lora_failed_rows_.end())
@@ -1946,6 +2061,8 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
       session.gdn_conv_pending_ = 0;
     }
   }
+  if (screen)
+    FinishScreen(screens);
   batch_rows_ = rows;
   wide_rows_ = wide ? rows : 0;
   return true;

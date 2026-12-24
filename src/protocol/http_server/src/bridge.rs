@@ -16,7 +16,7 @@ use tokio::runtime::Handle;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{Instant, Sleep};
 
-use crate::websocket::{IDLE_TIMEOUT, WsHandlerCallback, run_websocket_session};
+use crate::websocket::{GufoWsSession, IDLE_TIMEOUT, WsHandler, run_websocket_session};
 
 /// Bounded channel capacity for streaming responses. Keeps memory bounded while
 /// letting the producer run ahead of socket flushes by a few chunks.
@@ -25,45 +25,62 @@ const STREAM_CHANNEL_CAPACITY: usize = 4;
 const SSE_PING: &[u8] = b": ping\n\n";
 
 /// Shared cancellation flag. The transport and its observers own Arc refs.
-#[derive(Default)]
 pub struct GufoHttpCancel {
     cancelled: AtomicBool,
+    shutdown: watch::Receiver<bool>,
+    /// The handler was told of the server stop.
+    stop_seen: AtomicBool,
 }
 
 impl GufoHttpCancel {
+    pub(crate) fn new(shutdown: watch::Receiver<bool>) -> Self {
+        Self { cancelled: AtomicBool::new(false), shutdown, stop_seen: AtomicBool::new(false) }
+    }
+
     pub(crate) fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
     }
 
+    /// A server stop cancels every request at once. Each connection drops its
+    /// own request a little later, and one that ends first must not let
+    /// another start work.
     pub(crate) fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::Acquire)
+        if self.cancelled.load(Ordering::Acquire) {
+            return true;
+        }
+        let stopped = *self.shutdown.borrow();
+        if stopped {
+            self.stop_seen.store(true, Ordering::Release);
+        }
+        stopped
+    }
+
+    /// The connection is about to close without another byte. What a handler
+    /// that saw the stop still sends must not get ahead of that. An answer
+    /// finished without seeing it is whole, and may still go out.
+    pub(crate) fn stop_seen(&self) -> bool {
+        self.stop_seen.load(Ordering::Acquire)
     }
 }
 
-/// Optional callback invoked when the Rust stream emits an SSE heartbeat ping
-/// (used by `--trace` to record the ping bytes).
-pub(crate) struct HeartbeatCallback {
-    func: extern "C" fn(*mut std::ffi::c_void, *const u8, usize),
-    ctx: usize,
-}
+/// Called when a stream sends a ping (used by `--trace` to record its bytes).
+pub struct HeartbeatCallback(Box<OnPing>);
+type OnPing = dyn Fn(&[u8]) + Send;
 
 impl HeartbeatCallback {
-    pub(crate) fn new(
-        func: Option<extern "C" fn(*mut std::ffi::c_void, *const u8, usize)>,
-        ctx: *mut std::ffi::c_void,
-    ) -> Option<Self> {
-        func.map(|f| Self { func: f, ctx: ctx as usize })
+    pub fn from_fn(call: impl Fn(&[u8]) + Send + 'static) -> Self {
+        Self(Box::new(call))
     }
 
     fn notify(&self, bytes: &[u8]) {
-        (self.func)(self.ctx as *mut std::ffi::c_void, bytes.as_ptr(), bytes.len());
+        (self.0)(bytes);
     }
 }
 
 /// Error returned from `ResponseBody::poll_frame` when a streaming response
 /// fails mid-stream and must remain unterminated (e.g. raw PCM audio).
 #[derive(Debug)]
-pub(crate) struct StreamAbortError;
+pub struct StreamAbortError;
 
 impl fmt::Display for StreamAbortError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -73,14 +90,14 @@ impl fmt::Display for StreamAbortError {
 
 impl std::error::Error for StreamAbortError {}
 
-pub(crate) enum StreamItem {
+pub enum StreamItem {
     Chunk(Bytes),
     /// `true` = normal EOF (send terminating chunk); `false` = abort without
     /// terminating chunk.
     End(bool),
 }
 
-pub(crate) enum ResponseBody {
+pub enum ResponseBody {
     Empty,
     Full(Option<Bytes>),
     Stream {
@@ -125,10 +142,10 @@ impl Body for ResponseBody {
                 heartbeat,
                 heartbeat_interval,
                 on_heartbeat,
+                cancel,
                 done,
                 yielded_chunk,
                 pending_abort,
-                ..
             } => {
                 if *done {
                     return Poll::Ready(None);
@@ -137,7 +154,11 @@ impl Body for ResponseBody {
                     *done = true;
                     return Poll::Ready(Some(Err(StreamAbortError)));
                 }
-                match rx.poll_recv(cx) {
+                let item = rx.poll_recv(cx);
+                if cancel.stop_seen() {
+                    return Poll::Pending;
+                }
+                match item {
                     Poll::Ready(Some(StreamItem::Chunk(bytes))) => {
                         if let Some(sleep) = heartbeat.as_mut() {
                             sleep.as_mut().reset(Instant::now() + *heartbeat_interval);
@@ -249,7 +270,8 @@ impl GufoHttpResponder {
         self.tx.is_none()
     }
 
-    pub(crate) fn respond_buffered(
+    /// Sends the whole response; false when the client has left.
+    pub fn respond_buffered(
         &mut self,
         status: u16,
         headers: Vec<(HeaderName, HeaderValue)>,
@@ -294,6 +316,57 @@ impl GufoHttpResponder {
             return false;
         };
         tx.send(response).is_ok()
+    }
+
+    /// Sends a response whose body `write` hands over in pieces, each when the
+    /// client has room for it; its writer returns false once the client has
+    /// left. `write` returns whether the body is whole; the client sees any
+    /// other as cut. An event stream gets pings while it is silent. False when
+    /// the client has left.
+    pub fn respond_stream(
+        &mut self,
+        status: u16,
+        headers: Vec<(HeaderName, HeaderValue)>,
+        events: bool,
+        write: impl FnOnce(&mut (dyn FnMut(&[u8]) -> bool + Send)) -> bool,
+    ) -> bool {
+        let Some(mut stream) = self.respond_stream_begin(status, headers, events, false, None)
+        else {
+            return false;
+        };
+        let whole = write(&mut |data| stream.write(data));
+        stream.finish(whole)
+    }
+
+    /// As `respond_stream`, for a body that can fail before its first piece:
+    /// with `defer_headers` nothing is sent until then, and after such a
+    /// failure the request can still get another response. The error comes
+    /// back with whether the response had begun.
+    pub fn try_respond_stream<E>(
+        &mut self,
+        status: u16,
+        headers: Vec<(HeaderName, HeaderValue)>,
+        events: bool,
+        defer_headers: bool,
+        on_heartbeat: Option<HeartbeatCallback>,
+        write: impl FnOnce(&mut (dyn FnMut(&[u8]) -> bool + Send)) -> Result<bool, E>,
+    ) -> Result<bool, (E, bool)> {
+        let Some(mut stream) =
+            self.respond_stream_begin(status, headers, events, defer_headers, on_heartbeat)
+        else {
+            return Ok(false);
+        };
+        match write(&mut |data| stream.write(data)) {
+            Ok(whole) => Ok(stream.finish(whole)),
+            Err(error) if stream.started => {
+                stream.finish(false);
+                Err((error, true))
+            }
+            Err(error) => {
+                stream.abort_deferred(self);
+                Err((error, false))
+            }
+        }
     }
 
     pub(crate) fn respond_stream_begin(
@@ -346,11 +419,22 @@ impl GufoHttpResponder {
     /// thread once hyper hands over the connection. Returns after the session
     /// ends, so the request is logged, traced and counted for its whole
     /// duration.
+    /// Upgrades the connection with status 101 and runs `serve` on this thread
+    /// until the session ends. False when the connection was not upgraded;
+    /// `serve` then did not run.
+    pub fn respond_socket<'a>(
+        &mut self,
+        headers: Vec<(HeaderName, HeaderValue)>,
+        serve: impl FnOnce(&GufoWsSession) + 'a,
+    ) -> bool {
+        self.respond_websocket(101, headers, Box::new(move |session| serve(session)))
+    }
+
     pub(crate) fn respond_websocket(
         &mut self,
         status: u16,
         headers: Vec<(HeaderName, HeaderValue)>,
-        ws_handler: WsHandlerCallback,
+        ws_handler: WsHandler<'_>,
     ) -> bool {
         let Some(tx) = self.tx.take() else {
             return false;

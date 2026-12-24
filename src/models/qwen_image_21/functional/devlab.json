@@ -48,7 +48,8 @@
             "qwen-image-gpu"
           ],
           "rules": [
-            "image"
+            "image",
+            "shared-qwen-eager"
           ]
         }
       ]
@@ -69,8 +70,11 @@
         "tools/models/qwen_image_21/**",
         "src/serving/*/image*",
         "src/serving/*/sdapi*",
+        "src/serving/api/router/src/painter.rs",
         "src/protocol/image_request/**",
-        "tests/functional/image_service.py"
+        "tests/functional/image_service.py",
+        "src/ext/image.hpp",
+        "src/cli/dispatch/src/serve/image.rs"
       ],
       "owners": [
         "image"

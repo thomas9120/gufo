@@ -20,6 +20,7 @@
 #include <gufo/ext/sha256.hpp>
 #include <gufo/ext/text.hpp>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -32,6 +33,7 @@
 #include <vector>
 
 #include "loom_api.hpp"
+#include "loom_lock.hpp"
 #include "loom_package.hpp"
 
 namespace gufo::loom {
@@ -120,7 +122,8 @@ inline std::string BackendName(const ext::TextSpeculativeConfig& speculative) {
 }
 
 // One opened package; every Loom call is serialized on its mutex (recursive:
-// releasing a cache entry can release a checkpoint inside a runner call).
+// releasing a cache entry can release a checkpoint inside a runner call; fair:
+// decode epochs must not keep captures and new requests out).
 class LoomModel {
 public:
   // Gufo's own options size and complete the package: --sessions rows, each
@@ -148,6 +151,7 @@ public:
     else
       Warn(std::string("cannot read the GPU from the Loom driver (") +
            gpu_error + ")");
+    device_arch_ = gpu.target;
     package_ = package::Resolve(path, overrides, gpu, kRuntimeSdk);
     const std::string preset = package_.preset;
     if (!package_.note.empty())
@@ -178,13 +182,15 @@ public:
     embed_options.logits = DeclaresLogits(path);
     // A disk tier stores checkpoint images, which need elastic state.
     embed_options.elastic = checkpoint_images;
+    // --speculative off leaves the drafter's weights and state out: loaded but
+    // idle, it still takes memory and slows every decoded token.
+    embed_options.undrafted = options.speculative.off;
     char error[2048] = {};
     const auto open = [&] {
       error[0] = 0;
       return loom_text_embed_open_ex(&embed_options, &embed_, error,
                                      sizeof(error));
     };
-    int status = open();
     // Loom's compiler can reject a package's kernels at a small span count
     // that a wider one compiles (Qwen4 35B-A3B at 3 or 4 sessions: TARGET/034
     // in head_q6_k_wmma_m32). One epoch never holds more spans than rows, so
@@ -192,14 +198,35 @@ public:
     // multiple of 8.
     const std::uint32_t rows = embed_options.base.rows;
     const std::uint32_t wider = (rows + 7) / 8 * 8;
-    if (status != 0 && wider > rows &&
-        std::string_view(error).find("TARGET/") != std::string_view::npos) {
-      Warn(std::string("the package's kernels do not compile for ") +
-           std::to_string(rows) + " sessions (" + error +
-           "); opening with room for " + std::to_string(wider));
-      embed_options.span_capacity = wider;
-      status = open();
-    }
+    const auto open_wide = [&] {
+      int status = open();
+      if (status != 0 && wider > rows && embed_options.span_capacity == 0 &&
+          std::string_view(error).find("TARGET/") != std::string_view::npos) {
+        Warn(std::string("the package's kernels do not compile for ") +
+             std::to_string(rows) + " sessions (" + error +
+             "); opening with room for " + std::to_string(wider));
+        embed_options.span_capacity = wider;
+        status = open();
+      }
+      return status;
+    };
+    // A package whose programs need their drafter still serves with it loaded
+    // and idle. Not when memory ran out: the drafter only takes more.
+    const auto open_undrafted = [&] {
+      int status = open_wide();
+      if (status != 0 && embed_options.undrafted &&
+          std::string_view(error).find("RESOURCE_EXHAUSTED") ==
+              std::string_view::npos) {
+        const std::string why = error;
+        embed_options.undrafted = 0;
+        status = open_wide();
+        if (status == 0)
+          Warn("the package does not open without its drafter (" + why +
+               "); it stays loaded, unused");
+      }
+      return status;
+    };
+    int status = open_undrafted();
     if (status != 0 && embed_options.logits) {
       // A package whose state cannot return rows still serves, as before.
       std::fprintf(stderr,
@@ -207,7 +234,8 @@ public:
                    "device\n",
                    error);
       embed_options.logits = 0;
-      status = open();
+      embed_options.undrafted = options.speculative.off;
+      status = open_undrafted();
     }
     if (status != 0)
       throw std::runtime_error(std::string("loom: ") + error);
@@ -222,16 +250,15 @@ public:
           " needs a drafter, and this package has none; give one with " +
           DraftOption(options.speculative));
     }
-    // --speculative off decodes without the package's drafter.
     draft_depth_ = options.speculative.off ? 0 : info_.draft_depth;
-    if (options.speculative.off && info_.draft_depth)
-      std::fprintf(stderr,
-                   "loom: --speculative off: decoding without the package's "
-                   "drafter\n");
     loom_text_embed_logits_info(embed_, &logits_);
     chat_config_ = LoadChatConfig(path);
     extra_stops_ = LoadExtraStops(path);
+    LoadSamplingDefaults(path, preset);
     fingerprint_ = PackageFingerprint(path, preset);
+    // State saved without the drafter does not hold the drafter's part.
+    if (embed_options.undrafted)
+      fingerprint_ += ":undrafted";
   }
   ~LoomModel() {
     for (auto& [id, retained] : checkpoints_)
@@ -243,7 +270,7 @@ public:
 
   [[nodiscard]] const loom_text_embed_info_t& info() const { return info_; }
   /// Verified tokens per drafted step: the package's, or zero when the
-  /// package has no drafter or --speculative off turned it off.
+  /// package has no drafter or --speculative off left it out.
   [[nodiscard]] std::uint32_t draft_depth() const { return draft_depth_; }
   // The package's chat dialect: the "chat" object of its llm_config.json,
   // when it has one.
@@ -258,15 +285,26 @@ public:
   [[nodiscard]] bool ExtraStop(std::int32_t id) const {
     return std::ranges::find(extra_stops_, id) != extra_stops_.end();
   }
+  // The package's own sampling defaults, for requests and server options that
+  // set none; none when the package names none.
+  [[nodiscard]] const std::optional<sampling::TextSamplingDefaults>&
+  sampling_defaults() const {
+    return sampling_defaults_;
+  }
+  // The package's own sampler has min_p.
+  [[nodiscard]] bool device_min_p() const { return device_min_p_; }
   // The logits capability of this load (enabled: rows can be read).
   [[nodiscard]] const loom_text_embed_logits_info_t& logits() const {
     return logits_;
   }
-  // The package's manifest and programs (and the preset): persisted state is
-  // only valid for the same ones.
+  // The compiler target of the GPU Loom opens, such as "gfx1151"; empty when
+  // its driver did not say.
+  [[nodiscard]] const std::string& device_arch() const { return device_arch_; }
+  // The package's manifest and programs (and the preset, and whether its
+  // drafter is loaded): persisted state is only valid for the same ones.
   [[nodiscard]] const std::string& Fingerprint() const { return fingerprint_; }
   [[nodiscard]] loom_text_embed_t* embed() const { return embed_; }
-  std::recursive_mutex& mutex() const { return mutex_; }
+  FairRecursiveMutex& mutex() const { return mutex_; }
 
   // Throws on a nonzero status other than `allowed`.
   int Check(int status, const char* what, int allowed = 0) const {
@@ -347,10 +385,13 @@ private:
   loom_text_embed_t* embed_{nullptr};
   loom_text_embed_info_t info_{};
   std::uint32_t draft_depth_{0};
+  std::string device_arch_;
+  std::optional<sampling::TextSamplingDefaults> sampling_defaults_;
+  bool device_min_p_{false};
   loom_text_embed_logits_info_t logits_{};
   std::optional<json::Value> chat_config_;
   std::vector<std::int32_t> extra_stops_;
-  mutable std::recursive_mutex mutex_;
+  mutable FairRecursiveMutex mutex_;
   struct Retained {
     loom_text_embed_checkpoint_t* checkpoint;
     // use_clock_ when it was captured or last restored.
@@ -417,11 +458,101 @@ private:
     return ids;
   }
 
-  // The card declares "llm.logits" (the package carries the readback).
+  static std::optional<json::Value> ReadJson(const fs::path& file) {
+    std::ifstream in(file, std::ios::binary);
+    if (!in)
+      return std::nullopt;
+    const std::string text((std::istreambuf_iterator<char>(in)), {});
+    try {
+      return json::parse(text);
+    } catch (const std::exception&) {
+      return std::nullopt;
+    }
+  }
+
+  // What the package samples with when a request says nothing: the "sampling"
+  // options of the served preset, which Loom gives its chat program, else
+  // llm_config.json's "sampling_defaults" or "sampling". The same for every
+  // thinking mode: a chat program that changes them when thinking is off
+  // (Qwen's) does so in code. Only the controls Gufo sends the package's
+  // device sampler are published: its default of any other stays in force
+  // there. Every sampler takes temperature, top_p and top_k. min_p counts as
+  // supported when the served preset names it, because a chat program without
+  // it ignores a request's silently; llm_config.json proves nothing, as no
+  // program reads it.
+  void LoadSamplingDefaults(const std::string& path,
+                            const std::string& preset) {
+    const auto manifest = ManifestPath(path);
+    if (!manifest)
+      return;
+    const auto object = [](const json::Value* parent,
+                           const std::string& key) -> const json::Value* {
+      const auto* child = parent != nullptr && parent->is_object()
+                              ? parent->find(key)
+                              : nullptr;
+      return child != nullptr && child->is_object() ? child : nullptr;
+    };
+    const auto card = ReadJson(*manifest);
+    const auto config = ReadJson(manifest->parent_path() / "llm_config.json");
+    const auto* presets = object(card ? &*card : nullptr, "presets");
+    const json::Value* served = nullptr;
+    if (!preset.empty())
+      served = object(presets, preset);
+    else if (presets != nullptr && presets->members().size() == 1)
+      served = &presets->members().front().second;
+    const auto* options = object(object(served, "options"), "sampling");
+    if (const auto* min_p =
+            options != nullptr ? options->find("min_p") : nullptr)
+      device_min_p_ = min_p->is_number();
+    const auto* given = options;
+    for (const char* key : {"sampling_defaults", "sampling"})
+      if (given == nullptr)
+        given = object(config ? &*config : nullptr, key);
+    if (given == nullptr)
+      return;
+
+    sampling::TextSamplingValues values;
+    const auto read = [&](const char* key, double low, double high, auto set) {
+      const auto* value = given->find(key);
+      if (value == nullptr || value->is_null())
+        return;
+      const double number = value->is_number() ? value->as_double() : -1.0;
+      if (number >= low && number <= high)
+        set(number);
+      else
+        Warn(std::string("ignoring the package's default ") + key + " " +
+             value->dump());
+    };
+    read("temperature", 0.0, 100.0,
+         [&](double v) { values.temperature = static_cast<float>(v); });
+    read("top_p", 0.0, 1.0,
+         [&](double v) { values.top_p = static_cast<float>(v); });
+    read("top_k", 0.0, std::numeric_limits<std::int32_t>::max(),
+         [&](double v) { values.top_k = static_cast<std::int32_t>(v); });
+    if (device_min_p_)
+      read("min_p", 0.0, 1.0,
+           [&](double v) { values.min_p = static_cast<float>(v); });
+    for (const auto& [key, neutral] :
+         {std::pair{"presence_penalty", 0.0},
+          std::pair{"frequency_penalty", 0.0}, std::pair{"repeat_penalty", 1.0},
+          std::pair{"repetition_penalty", 1.0}})
+      if (const auto* value = options != nullptr ? options->find(key) : nullptr;
+          value != nullptr && value->is_number() &&
+          value->as_double() != neutral)
+        std::fprintf(stderr,
+                     "loom: the package's own sampler applies its default %s "
+                     "%s; Gufo does not report it\n",
+                     key, value->dump().c_str());
+    if (values != sampling::TextSamplingValues{})
+      sampling_defaults_ =
+          sampling::TextSamplingDefaults{values, values, values};
+  }
+
   static void Warn(const std::string& message) {
     ext::Host{}.Log(ext::LogLevel::kWarn, "loom", message);
   }
 
+  // The card declares "llm.logits" (the package carries the readback).
   static bool DeclaresLogits(const std::string& path) {
     const auto manifest = ManifestPath(path);
     if (!manifest)
@@ -469,7 +600,10 @@ public:
                     loom_text_embed_request_t* request)
       : model(std::move(model)), request(request) {}
   ~LoomPromptContext() override {
-    std::lock_guard lock(model->mutex());
+    // Only a projection is the model's; the rest is the request's own.
+    std::unique_lock lock(model->mutex(), std::defer_lock);
+    if (projecting)
+      lock.lock();
     loom_text_embed_request_free(request);
   }
   std::shared_ptr<LoomModel> model;
@@ -477,7 +611,9 @@ public:
   // Input ranges replaced by projected image features; images are projected
   // on the first prefill that needs them.
   std::vector<std::pair<std::size_t, std::size_t>> images;
-  mutable bool projected{false};
+  // A projection was started, whether or not it succeeded: the projector may
+  // hold the request until it is freed under the model mutex.
+  mutable bool projecting{false};
   // Reasoning tokens allowed before the runner closes reasoning.
   std::optional<std::size_t> reasoning_budget;
   // The prompt ends inside an open reasoning block.

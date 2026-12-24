@@ -110,6 +110,20 @@ void Planning() {
   assert(plan.size() == 2 && plan[1].boundary == 10000);
   assert(PlanCaptures(adapter, *slot, {10000, 0, 1500, 0, true, false, {}, 0})
              .size() == 2);
+  // Room for two or more spreads them up to the deepest, where another
+  // question about the same document resumes.
+  plan = PlanCaptures(adapter, *slot, {10000, 0, 1500, 0, true, false, {}, 2});
+  assert(plan.size() == 4 && plan[1].boundary == 4096 &&
+         plan[2].boundary == 8192);
+  plan = PlanCaptures(adapter, *slot, {10000, 0, 1500, 0, true, false, {}, 3});
+  assert(plan.size() == 5 && plan[1].boundary == 2048 &&
+         plan[2].boundary == 4096 && plan[3].boundary == 8192);
+  // A budget too small for the deepest one keeps the shallowest instead, not
+  // a slot for a capture it would refuse.
+  plan = PlanCaptures(adapter, *slot,
+                      {10000, 0, 1500, 0, true, false, {}, 2, {}, 8191});
+  assert(plan.size() == 4 && plan[1].boundary == 2048 &&
+         plan[2].boundary == 4096);
   // Grid points on pass ends, or halfway through a pass of 8192 rows or
   // more: each snaps to the stop before it, once, and one with none past the
   // reused prefix is dropped. Required and branch points still split passes.
@@ -153,6 +167,8 @@ void Planning() {
   assert(GridLimit(8ULL << 30, 133'100'000) == 4);
   assert(GridLimit(1ULL << 30, 133'100'000) == 0);
   assert(GridLimit(1ULL << 30, 0) == 4);
+  // NemoChonk's 1 GiB share beside streamed experts, about 33 MB each.
+  assert(GridLimit(1ULL << 30, 33'000'000) == 2);
 }
 void Branches() {
   for (bool branched : {false, true}) {
@@ -783,6 +799,52 @@ void RetryCopyReplacesItsNearbySource() {
   RetentionRequest distant{far, {1}, {}, RetentionPurpose::kRetry, 16};
   distant.source = other;
   assert(!f.policy.Reclaim(distant));
+}
+// The session page pool sheds checkpoints to get pages back. One whose pages
+// would not come back stays, whatever its rank, and with none left that helps
+// nothing is evicted (#2351).
+void ReclaimKeepsRecordsThatReturnNoMemory() {
+  PressureFixture f;
+  std::vector<CheckpointId> added;
+  for (Token first = 1; first <= 4; ++first)
+    added.push_back(f.Add(Conversation(first, 16)));
+  std::vector<Token> incoming{99, 99, 99, 99, 99, 99, 99, 99, 99};
+  RetentionRequest request{incoming, {1}, {}};
+  std::map<Token, std::size_t> asked;
+  std::set<Token> returning{2, 4};
+  request.returns_memory = [&](const Checkpoint& checkpoint) {
+    const auto first = checkpoint.Tokens().front();
+    ++asked[first];
+    return returning.contains(first);
+  };
+  const auto evicts = [&](std::size_t conversation) {
+    asked.clear();
+    assert(f.policy.Reclaim(request));
+    assert(f.log.events.back().checkpoint == added[conversation - 1]);
+    for (const auto& [first, count] : asked)
+      assert(count == 1);
+  };
+  // The oldest goes first; here the oldest that returns memory.
+  evicts(2);
+  evicts(4);
+  asked.clear();
+  const auto events = f.log.events.size();
+  assert(!f.policy.Reclaim(request));
+  assert(f.log.events.size() == events);
+  assert(asked == (std::map<Token, std::size_t>{{1, 1}, {3, 1}}));
+  assert(f.Cached(Conversation(1, 16)) == 16);
+  assert(f.Cached(Conversation(3, 16)) == 16);
+  // A protected record is not asked about.
+  returning = {1, 3};
+  const std::array keep{added[0]};
+  request.protected_checkpoints = keep;
+  evicts(3);
+  assert(!asked.contains(1));
+  // Without the check every record is a candidate, as before.
+  request.protected_checkpoints = {};
+  request.returns_memory = {};
+  evicts(1);
+  assert(!f.policy.Reclaim(request));
 }
 void ResumedRetryReclaimsCoveredHistory() {
   PressureFixture f;
@@ -1739,6 +1801,7 @@ int main() {
   ReusedCheapCheckpointKeepsRecency();
   PersistingCheckpointIsNotAVictim();
   RetryCopyReplacesItsNearbySource();
+  ReclaimKeepsRecordsThatReturnNoMemory();
   ResumedRetryReclaimsCoveredHistory();
   ShortRetryKeepsItsOwnEditHistory();
   LongResumedRetryReclaimsOnlyOwnAncestors();

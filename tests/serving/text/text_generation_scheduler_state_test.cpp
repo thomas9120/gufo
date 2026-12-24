@@ -225,6 +225,58 @@ TEST_CASE("TestRetryDuringCancelledStreamAlignsToItsFrontier") {
   }
 }
 
+// A replayed answer can align to more tokens than its text had. Its output
+// still ends where the shared state ends, here before the context: a runner
+// may declare fewer bytes than the whole pages its context takes.
+TEST_CASE("TestAlignedReplayEndsWithTheSharedState") {
+  auto control = std::make_shared<FakeControl>();
+  control->max_context = 16384 + 500;
+  control->shared_full_sessions = 1;
+  control->snapshots = true;
+  control->incremental_text_is_exact = true;
+  auto scheduler = MakeScheduler(control, 2);
+  const auto shared = scheduler->SharedStateSnapshot();
+  Expect(shared && shared->max_prompt_tokens == 16383,
+         "the shared state ends before the context");
+  const auto first = scheduler->Submit({1, 10}, 3, 0.0F).Wait();
+  Expect(first.tokens == ExpectedTokens(1, 3), "the answer samples 100 to 102");
+  // One token spells the three sampled ones.
+  const auto replay = scheduler->Submit({1, 10, 100101102, 7}, 0, 0.0F).Wait();
+  Expect(
+      replay.prompt_tokens == 6 && replay.tokens.size() == 16384 - 6 &&
+          replay.finish_reason == TextGenerationBackend::FinishReason::kLength,
+      "an aligned replay ends with length at the end of the shared state");
+}
+
+// /slots reads a session's prompt size and token limit while admission aligns
+// the replayed answer and rewrites both. ThreadSanitizer reports the race if
+// they are not read and written under one lock.
+TEST_CASE("TestSessionStatesDuringFrontierAlignment") {
+  for (int round = 0; round < 20; ++round) {
+    auto control = std::make_shared<FakeControl>();
+    control->snapshots = true;
+    control->incremental_text_is_exact = true;
+    auto scheduler = MakeScheduler(control, 1);
+    const auto first = scheduler->Submit({1, 10}, 1, 0.0F).Wait();
+    std::atomic<bool> stop{false};
+    std::atomic<bool> plausible{true};
+    std::jthread slots([&] {
+      while (!stop)
+        for (const auto& state : scheduler->SessionStates())
+          if (state.processing && state.prompt_tokens != 4 &&
+              state.prompt_tokens != 5)
+            plausible = false;
+    });
+    // Pieces "10" and "0" replay the text of the sampled token 100.
+    const auto replay = scheduler->Submit({1, 10, 10, 0, 7}, 1, 0.0F).Wait();
+    stop = true;
+    slots.join();
+    Expect(first.tokens == ExpectedTokens(1, 1) && replay.prompt_tokens == 4,
+           "the replay is aligned to its frontier");
+    Expect(plausible, "a session reports its prompt before or after alignment");
+  }
+}
+
 // A runner may attach a prompt context to every request (Inkling 2 passes its
 // tool names). A context that declares itself independent of the
 // tokenization, and carries no cache inputs, keeps the replayed answer
@@ -326,15 +378,17 @@ TEST_CASE("TestIgnoreEosIsRequestScoped") {
   const auto normal = scheduler->Submit({1}, 4, sampling).Wait();
   Expect(normal.tokens.empty() &&
              normal.finish_reason ==
-                 gufo::server::TextGenerationBackend::FinishReason::kStop,
-         "normal request stops at EOS");
+                 gufo::server::TextGenerationBackend::FinishReason::kStop &&
+             normal.stop_token == 77u,
+         "normal request stops at EOS and names the token");
   TextGenerationScheduler::RequestMetadata metadata;
   metadata.stop_at_eos = false;
   const auto ignored =
       scheduler->Submit({2}, 4, sampling, {}, false, metadata).Wait();
   Expect(ignored.tokens.size() == 4 &&
              ignored.finish_reason ==
-                 gufo::server::TextGenerationBackend::FinishReason::kLength,
+                 gufo::server::TextGenerationBackend::FinishReason::kLength &&
+             !ignored.stop_token,
          "ignore-EOS request reaches its exact token limit");
   const auto restored = scheduler->Submit({3}, 4, sampling).Wait();
   Expect(restored.tokens.empty() &&
@@ -436,6 +490,106 @@ TEST_CASE("TestTokenLogprobs") {
            stream ? "metadata counts toward backpressure limits"
                   : "metadata does not count toward the text byte limit");
   }
+}
+
+TEST_CASE("TestBackendRefusesWhatTheRunnerCannotHonor") {
+  auto control = std::make_shared<FakeControl>();
+  control->refuses_controls = true;
+  gufo::server::InferenceBackend backend;
+  std::string error;
+  Expect(backend.load(std::make_shared<FakeRunner>(control), &error), error);
+  gufo::sampling::SamplingConfig server;
+  server.min_p = 0.05F;
+  server.repeat_penalty = 1.1F;
+  backend.set_sampling_defaults(0, server,
+                                gufo::sampling::SamplingOverrides::All());
+  const auto refused = [&](const gufo::sampling::SamplingConfig& sampling) {
+    std::size_t count = 0;
+    const auto attempt = [&](auto call) {
+      try {
+        call();
+      } catch (const std::invalid_argument& failure) {
+        count += std::string_view(failure.what()) == "no such control" ? 1 : 0;
+      }
+    };
+    gufo::ext::ChatRequest request;
+    request.messages.emplace_back(gufo::ext::ChatRole::kUser, "Hi");
+    attempt([&] { (void)backend.chat(request, 1, sampling, {}, {}); });
+    attempt([&] { (void)backend.start_chat(request, 1, sampling, {}, false); });
+    attempt([&] {
+      (void)backend.complete("Hi", 1, sampling, {}, {}, "", {}, true, true,
+                             true);
+    });
+    attempt([&] {
+      (void)backend.start_complete("Hi", 1, sampling, {}, false, false, "", {},
+                                   false, true, true, true, {});
+    });
+    return count;
+  };
+  Expect(refused(server) == 0, "the server's own defaults refuse nothing");
+  auto request = server;
+  request.min_p = 0.2F;
+  Expect(refused(request) == 4, "min_p set by a request is refused everywhere");
+  request = server;
+  request.presence_penalty = 0.5F;
+  Expect(refused(request) == 4, "so is a penalty");
+
+  // Token counts and rendered prompts refuse what chat() refuses.
+  gufo::ext::ChatRequest format;
+  format.messages.emplace_back(gufo::ext::ChatRole::kUser, "Hi");
+  std::size_t count = 0;
+  const auto attempt = [&](auto call) {
+    try {
+      call();
+    } catch (const std::invalid_argument& failure) {
+      count += std::string_view(failure.what()) == "no such control" ? 1 : 0;
+    }
+  };
+  attempt([&] { (void)backend.count_chat_tokens(format); });
+  attempt([&] { (void)backend.render_chat_prompt(format); });
+  Expect(count == 0, "a plain request is counted and rendered");
+  format.response_format = gufo::sampling::JsonConstraint::Object();
+  attempt([&] { (void)backend.count_chat_tokens(format); });
+  attempt([&] { (void)backend.render_chat_prompt(format); });
+  Expect(count == 2, "an unsupported format is refused there too");
+
+  // The server's own reasoning budget refuses nothing; another one does.
+  gufo::ext::ChatRequest budget;
+  budget.messages.emplace_back(gufo::ext::ChatRole::kUser, "Hi");
+  budget.reasoning.budget_tokens = 32;
+  backend.set_reasoning_defaults(budget.reasoning);
+  attempt([&] { (void)backend.count_chat_tokens(budget); });
+  Expect(count == 2, "the server's reasoning budget is not refused");
+  budget.reasoning.budget_tokens = 64;
+  attempt([&] { (void)backend.count_chat_tokens(budget); });
+  Expect(count == 3, "a request's reasoning budget is refused");
+}
+
+TEST_CASE("TestRawCompletionDefaultsFollowTheServerThinkingMode") {
+  // The routes resolve a raw completion's defaults for the server's thinking
+  // mode, so a preset that differs by mode must not look set by the request.
+  auto control = std::make_shared<FakeControl>();
+  control->refuses_controls = true;
+  gufo::sampling::TextSamplingValues on;
+  auto off = on;
+  off.presence_penalty = 1.5F;
+  control->sampling_defaults =
+      gufo::sampling::TextSamplingDefaults{on, on, off};
+  gufo::server::InferenceBackend backend;
+  std::string error;
+  Expect(backend.load(std::make_shared<FakeRunner>(control), &error), error);
+  backend.set_reasoning_defaults({.enabled = false});
+  const auto sampling = backend.sampling_defaults().Resolve(false);
+  Expect(sampling.presence_penalty == 1.5F, "the preset applies");
+  bool refused = false;
+  try {
+    (void)backend.complete("Hi", 1, sampling, {}, {}, "", {}, true, true, true);
+    (void)backend.start_complete("Hi", 1, sampling, {}, false, false, "", {},
+                                 false, true, true, true, {});
+  } catch (const std::invalid_argument&) {
+    refused = true;
+  }
+  Expect(!refused, "the server's own preset refuses nothing");
 }
 
 #if defined(ENGINE_ENABLE_HIP)

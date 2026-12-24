@@ -1,5 +1,32 @@
 # Qwen3.8 Flash-Next quality
 
+## Screened output head and draft lengths, December 22, 2026
+
+UD-Q4_K_XL on gfx1151 against `main` `e355a35d8`.
+
+- **Same logits.** A screened row holds exact logits, computed as the whole
+  head computes them. `qwen4exp_head_screen_test` and
+  `qwen4exp_q6k_head_screen_test` compare its rows with the whole head's bit for
+  bit, with penalties, grammar masks and cut thresholds.
+- **Same selection.** `qwen4exp_screened_row_test` compares about 49,000
+  selections with those from the whole row: every one the short row decides is
+  bit-identical, and the others read the whole row. The test fails when the
+  check that a cut row decides its top-p set is removed, when penalties are
+  ignored in it, and when the penalty bound is halved.
+- **Same text.** Over HTTP (29 requests: greedy, sampled, penalties, log
+  probabilities, JSON schema, tool calls, two turns, four clients), every text
+  and log probability without a drafter matches `main`; with MTP or DFlash2
+  every greedy, schema and tool-call text does.
+- **Same distribution.** With a drafter, sampled requests draw other texts than
+  `main` because blocks end elsewhere. A block's length depends only on
+  probabilities known before each draw. An exact enumeration in rational
+  arithmetic (40 random targets and drafters) gives the target's distribution
+  in every case; ending blocks by the drawn token's own probability is off by up
+  to 0.134 in total variation. `mtp_sampling_test` checks the block frequencies
+  with the model's fitted rule.
+- **Same text in a batch.** Eight seeded and eight greedy requests give the
+  same text alone and beside three others with DFlash2.
+
 ## Text LoRA with extension stages, December 15, 2026
 
 On gfx1151 with UD-Q4_K_XL, `qwen38_flash_next_text_lora_test` ran all 300 dense adapter sites through custom stages. With zero B at every site, the frontier logits matched the same stages without an adapter byte for byte after 40 and 1,025 prompt rows and after the next decode step. Separate nonzero adapters for Q, K, V, attention output, GDN QKV, GDN gate, GDN output, shared gate, shared up and shared down each changed logits on a 40-row prefill and when enabled only for decode after an identical stock prefix. With a nonzero adapter, all 3,228,160 logits from a packed batch of 2, 7 and 4 rows matched independent sessions byte for byte.
@@ -1481,7 +1508,16 @@ next-token NLL over a long prompt file in 2,048-token passes.
 
 ## Benchmark method
 
-All Gufo tables were refreshed on October 18, 2026, with the clean production
+The published one-host Gufo tables are from December 24, 2026: Nix build
+`f1e62536` (binary SHA-256 prefix `5249b24f6f3b827f`) on Gorgon Halo, measured with
+`tools/bench/bench-model.py qwen3.8-flash-next --all-drafters`. The GPU edge
+stayed at or below 87 °C, and every multi-user DFlash2 and MTP completion
+matched its one-user AR control. The Strix Halo tables copy these values. The
+rest of this section describes the
+October 18 refresh, whose Gufo rows they replace, and the retained llama.cpp
+runs.
+
+The October 18, 2026 refresh used the clean production
 Nix build `fec4759d` (ELF SHA-256 prefix `1d822fb97b4639c61`).
 The pinned compiler and dependencies are unchanged; the package includes the
 qualified ROCr host-memory patch. Every single-user row reproduces the

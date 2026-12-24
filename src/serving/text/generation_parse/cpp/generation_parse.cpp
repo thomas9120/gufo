@@ -136,6 +136,8 @@ struct GenerationStream::Host {
         dialect->syntax->tagged->raw_value_open ==
             dialect->syntax->tagged->typed_value_open)
       flags |= GUFO_GENERATION_UNTYPED_VALUES;
+    if (setup.markup.unenforced_values)
+      flags |= GUFO_GENERATION_UNENFORCED_VALUES;
     if (setup.track_spans)
       flags |= GUFO_GENERATION_TRACK_SPANS;
     if (setup.buffered)
@@ -341,6 +343,19 @@ struct GenerationStream::Host {
   std::vector<GufoScannedCall> scanned_calls;
   std::vector<GufoGenerationRange> ranges;
 };
+
+GenerationParse::GenerationParse(const GenerationSetup& setup)
+    : host_(std::make_unique<GenerationStream::Host>(setup)) {}
+
+GenerationParse::~GenerationParse() = default;
+
+const GufoGenerationConfig& GenerationParse::config() const {
+  return host_->config;
+}
+
+void GenerationParse::Rethrow() const {
+  host_->failure.Rethrow();
+}
 
 GenerationStream::GenerationStream(const GenerationSetup& setup)
     : host_(std::make_unique<Host>(setup)) {

@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -123,7 +124,7 @@ class PlanTest(unittest.TestCase):
                          ['loom-qwen35-2b', 'loom-qwen35-2b-gguf'])
 
     def test_music_runs_its_service_with_the_decoder(self):
-        for path in ('src/models/yue2/provider.cpp', 'src/serving/media/media_jobs.cpp',
+        for path in ('src/models/yue2/provider.cpp', 'src/serving/media/media_service/src/jobs.rs',
                      'src/ext/audio_generation.hpp'):
             with self.subTest(path=path):
                 self.assertEqual(self.models(path), {'yue2-3b'})
@@ -150,14 +151,22 @@ class PlanTest(unittest.TestCase):
 
     def test_shared_qwen_covers_its_consumers(self):
         # DeepSeek has its own tokenizer and template, and no shared-Qwen profile.
-        # Qwen-Image takes the tokenizer and Qwen3-TTS the control tokens.
+        # Qwen-Image and the reranker take the tokenizer, Qwen3-TTS the control
+        # tokens; speech and music link the kernels, and no LLM the eager layer.
         text = {'flash-next-q4', 'qwen4-35b-a3b-q4', 'qwen27-q4'}
         tts = {'qwen3-tts-base', 'qwen3-tts-custom', 'qwen3-tts-design', 'qwen3-tts-custom-npu'}
         for path, expected in [('src/families/qwen/text/chat_template.hpp', text),
                                ('src/families/qwen/vision/encoder.hip', text),
-                               ('src/families/qwen/text/tokenizer.cpp', text | {'qwen-image-turbo'} | tts),
+                               ('src/families/qwen/draft_vocab/draft_vocab.hpp', text),
+                               ('src/families/qwen/config/qwen_config.cpp', text),
+                               ('src/families/qwen/new_library/file.cpp', text),
+                               ('src/families/qwen/kernels/gemv.hip', text | tts | {'yue2-3b'}),
+                               ('src/families/qwen/hip_common/rope.hpp', text | tts | {'yue2-3b'}),
+                               ('src/families/qwen/eager/eager_ops.hip', tts | {'qwen-image-turbo', 'yue2-3b'}),
+                               ('src/families/qwen/text/tokenizer.cpp',
+                                text | tts | {'qwen-image-turbo', 'qwen3-reranker-0.6b'}),
                                ('src/families/qwen/control_tokens/control_tokens.hpp',
-                                text | {'qwen-image-turbo'} | tts)]:
+                                text | tts | {'qwen-image-turbo', 'qwen3-reranker-0.6b'})]:
             with self.subTest(path=path):
                 self.assertEqual(self.models(path), expected)
 
@@ -173,7 +182,7 @@ class PlanTest(unittest.TestCase):
             plan = self.plan(path)
             planned = {group['profile'].split('/')[0] for group in plan['groups']}
             for model in plan['models']:
-                if model['category'] == 'llm':
+                if model['category'] == 'llm' and not model.get('gpu_tests_only'):
                     with self.subTest(path=path, model=model['id']):
                         self.assertIn(model['id'], planned)
 
@@ -202,25 +211,133 @@ class PlanTest(unittest.TestCase):
 
     def test_hosted_check_list_selects_no_model(self):
         # Hosted CPU test sources, which CI runs itself, select no model.
-        self.assertEqual(self.models('tests/cli/bench/bench_test.cpp'), set())
-        self.assertEqual(self.models('tests/cli/bench/bench_test.cpp', 'src/models/embedding_gemma2/hip/ops.hip'),
+        self.assertEqual(self.models('tests/cli/text/bench_test.cpp'), set())
+        self.assertEqual(self.models('tests/cli/text/bench_test.cpp', 'src/models/embedding_gemma2/hip/ops.hip'),
                          {'embedding-gemma2', 'embedding-gemma2-npu'})
         self.assertEqual(self.models('cmake/toolchains/windows-therock.cmake'), self.models('CMakeLists.txt'))
         # Other hosted test sources select none either; the code they test still does.
         self.assertEqual(self.models('tests/serving/api/openai_chat_test.cpp', 'tests/serving/api/http_server_test.cpp'), set())
-        self.assertEqual(self.models('tests/serving/api/openai_chat_test.cpp', 'src/serving/api/openai_chat.cpp'),
-                         {'flash-next-q4', 'qwen27-q4', 'inkling-2-mini', 'nemochonk-nano', 'qwen4-35b-a3b-q4'})
-        self.assertEqual(self.models('tests/serving/audio/audio_websocket_test.cpp'),
-                         {'qwen3-asr', 'qwen3-asr-npu'} | {'qwen3-tts-base', 'qwen3-tts-custom', 'qwen3-tts-design', 'qwen3-tts-custom-npu'})
-        self.assertEqual(self.models('tests/cli/unlisted_test.cpp'), self.models('CMakeLists.txt'))
+        for path in ('src/serving/api/router/src/chat.rs', 'src/serving/api/router/src/completions.rs',
+                     'src/serving/api/router/src/generation.rs', 'src/serving/api/router/src/logprobs.rs',
+                     'src/serving/api/generation_host.cpp'):
+            with self.subTest(path=path):
+                self.assertEqual(self.models('tests/serving/api/openai_chat_test.cpp', path),
+                                 {'flash-next-q4', 'qwen27-q4', 'inkling-2-mini', 'nemochonk-nano', 'qwen4-35b-a3b-q4'})
+        for path in ('tests/serving/audio/audio_websocket_test.cpp', 'src/serving/api/router/src/socket.rs',
+                     'src/serving/api/socket_models_host.cpp', 'src/serving/audio/cpp/socket_models.hpp'):
+            with self.subTest(path=path):
+                self.assertEqual(self.models(path),
+                                 {'qwen3-asr', 'qwen3-asr-npu'} | {'qwen3-tts-base', 'qwen3-tts-custom', 'qwen3-tts-design', 'qwen3-tts-custom-npu'})
+        self.assertEqual(self.models('tests/cli/unlisted_test.cpp'), set())
+        for path in ('tools/bench/model-bench.py', 'schemas/benchmarks.schema.json', 'vcpkg.json',
+                     'examples/extension_template/extension.json', 'include/gufo/ext/tts.hpp',
+                     'src/tooling/eval/src/lib.rs', 'src/serving/decision/cpp/decision_service.cpp',
+                     'src/serving/vision/video_jobs/src/lib.rs', 'src/ext/video.hpp'):
+            with self.subTest(path=path):
+                self.assertEqual(self.models(path), set())
+
+    def test_shared_api_and_build_paths_select_every_model_by_rule(self):
+        # An explicit rule, not the fallback; Cargo and extension changes gate speed like a build change.
+        for path in ('src/serving/api/api_host.cpp', 'src/serving/launch/serve_launch.cpp',
+                     'src/serving/metrics/src/lib.rs', 'src/ext/runtime.cpp', 'include/gufo/ext/registry.hpp',
+                     'Cargo.lock', 'rust-toolchain.toml', 'extensions.lock'):
+            with self.subTest(path=path):
+                plan = self.plan(path)
+                self.assertEqual({model['id'] for model in plan['models']}, self.models('CMakeLists.txt'))
+                self.assertEqual(plan['paths'][0]['rules'], ['shared-infrastructure'])
+                self.assertTrue(all(model['timing_checks'] for model in plan['models']))
+
+    def test_service_changes_select_no_llm(self):
+        shims = 'src/cli/dispatch/'
+        for path, category in [
+            (shims + 'src/serve/image.rs', {'image'}),
+            (shims + 'src/serve/speech.rs', {'asr', 'tts'}),
+            (shims + 'cpp/speak_shim.cpp', {'tts'}),
+            (shims + 'cpp/decision_shim.cpp', set()),
+            (shims + 'src/serve/decision.rs', set()),
+            (shims + 'src/serve/video.rs', set()),
+            # Only the services' hosted tests include it, no GPU test.
+            ('tests/support/serve_scenario.hpp', set()),
+            # The hosted jobs and the plan job run the planner's own tests.
+            ('tests/functional/test_devlab.py', set())]:
+            with self.subTest(path=path):
+                self.assertEqual({model['category'] for model in self.plan(path)['models']}, category)
+
+    def test_launch_and_command_line_files_keep_every_llm(self):
+        root = devlab_models.HERE.parents[1]
+        llms = self.models('src/runtime/sampling/sampling.cpp')
+        everything = self.models('CMakeLists.txt')
+        # Files of one modality other than text, which no LLM command line or launch runs.
+        shims = 'src/cli/dispatch/'
+        other = {shims + 'cpp/decision_shim.cpp', shims + 'cpp/speak_shim.cpp',
+                 *(f'{shims}src/serve/{name}.rs' for name in
+                   ('decision', 'embedding', 'image', 'media', 'rerank', 'speech', 'video'))}
+        # Sampling options run on Flash-Next alone (text-optional-features).
+        narrowed = other | {shims + 'src/sampling.rs'}
+        files = {path.relative_to(root).as_posix() for folder in ('src/serving/launch', shims)
+                 for path in (root / folder).rglob('*') if path.is_file()}
+        self.assertLessEqual(narrowed, files)
+        for path in sorted(files - narrowed):
+            with self.subTest(path=path):
+                self.assertLessEqual(everything, self.models(path))
+        for path in sorted(other):
+            with self.subTest(path=path):
+                self.assertFalse(llms & self.models(path))
+        # Other code an LLM routes, builds or is tested through.
+        for path in ('src/serving/api/api_host.cpp', 'src/formats/png/src/lib.rs', 'Cargo.toml', 'Cargo.lock',
+                     'src/platform/ffi/rust_bundle/src/lib.rs', 'tests/functional/runner.py'):
+            with self.subTest(path=path):
+                self.assertLessEqual(llms, self.models(path))
+        # The reranker launches through the service host, and so does each service that moves to Rust.
+        self.assertEqual(self.models('src/serving/launch/serve_host/src/launch.rs'),
+                         everything | {'qwen3-reranker-0.6b', 'yue2-3b'})
+
+    def test_only_workflows_devlab_runs_select_models(self):
+        """The Linux validation workflow and the build it calls; the rest cannot change what Devlab tests."""
+        root = devlab_models.HERE.parents[1]
+        if not (root / '.github').exists():
+            self.skipTest('no .github in this source tree')
+        everything = self.models('CMakeLists.txt')
+        used, called = set(), {'.github/workflows/devlab-linux.yml'}
+        while called:
+            used |= called
+            called = {path for file in called
+                      for path in re.findall(r'uses: \./(\S+)', (root / file).read_text(encoding='utf-8'))} - used
+            # Pruning runs after the build and only deletes caches.
+            called.discard('.github/workflows/caches.yml')
+        self.assertIn('.github/workflows/linux-build.yml', used)
+        for file in sorted(path for path in (root / '.github').rglob('*') if path.is_file()):
+            path = file.relative_to(root).as_posix()
+            with self.subTest(path=path):
+                self.assertEqual(self.models(path), everything if path in used else set())
+
+    def test_public_headers_with_code_are_not_hosted_only(self):
+        # "hosted-only" takes include/gufo/ext/ because its headers forward to src/.
+        root = devlab_models.HERE.parents[1]
+        forwarding = re.compile(r'\s*(//.*|#\s*(pragma once|include|if|ifdef|ifndef|else|endif)\b.*)?')
+        for header in sorted((root / 'include/gufo/ext').rglob('*')):
+            if header.suffix not in ('.hpp', '.h', '.def'):
+                continue
+            path = header.relative_to(root).as_posix()
+            if not all(forwarding.fullmatch(line) for line in header.read_text(encoding='utf-8').splitlines()):
+                with self.subTest(path=path):
+                    self.assertNotIn('hosted-only', self.plan(path)['paths'][0]['rules'])
+
+    def test_harness_modules_are_not_hosted_only(self):
+        # Suites also import modules from tools/, which "hosted-only" takes otherwise.
+        root = devlab_models.HERE.parents[1]
+        for module in run_module.harness_files():
+            path = module.relative_to(root).as_posix()
+            with self.subTest(path=path):
+                self.assertTrue(self.models(path) & self.models('src/runtime/sampling/sampling.cpp'))
 
     def test_category_and_fixture_ownership(self):
         for path, expected in [
             ('src/models/embedding_gemma2/hip/ops.hip', {'embedding-gemma2', 'embedding-gemma2-npu'}),
-            ('src/serving/api/audio_asr_api.cpp', {'qwen3-asr', 'qwen3-asr-npu'}),
+            ('src/serving/api/router/src/transcription.rs', {'qwen3-asr', 'qwen3-asr-npu'}),
             # The WebSocket protocols' Rust homes and the shared turn detector (#1507).
             ('src/protocol/realtime_voice/src/session.rs', {'qwen3-asr', 'qwen3-asr-npu'}),
-            ('src/serving/audio/voice_activity.hpp', {'qwen3-asr', 'qwen3-asr-npu'}),
+            ('src/serving/audio/src/voice_activity.rs', {'qwen3-asr', 'qwen3-asr-npu'}),
             ('src/protocol/speech_stream/src/lib.rs',
              {'qwen3-tts-base', 'qwen3-tts-custom', 'qwen3-tts-design', 'qwen3-tts-custom-npu'}),
             ('src/models/qwen3_tts/hip/synthesis_runtime.cpp', {'qwen3-tts-base', 'qwen3-tts-custom', 'qwen3-tts-design', 'qwen3-tts-custom-npu'}),
@@ -228,10 +345,41 @@ class PlanTest(unittest.TestCase):
              {'qwen3-asr', 'qwen3-asr-npu'} | {'qwen3-tts-base', 'qwen3-tts-custom', 'qwen3-tts-design', 'qwen3-tts-custom-npu'}),
             ('src/platform/npu/bfp_gemm.cpp', NPU_MODELS),
             ('src/models/qwen_image_21/hip/denoise.hip', {'qwen-image-turbo'}),
-            ('src/serving/api/image_api.cpp', {'qwen-image-turbo'})]:
+            ('src/serving/api/router/src/painter.rs', {'qwen-image-turbo'}),
+            ('src/serving/api/router/src/images.rs', {'qwen-image-turbo'})]:
             self.assertEqual(self.models(path), expected)
         self.assertEqual(self.models('docs/server.md'), set())
         self.assertEqual(self.models('src/models/minimax_h3/runtime.cpp'), set())
+
+    def test_serving_and_contract_paths_select_their_category(self):
+        llms = self.models('src/runtime/sampling/sampling.cpp')
+        asr = {'qwen3-asr', 'qwen3-asr-npu'}
+        tts = {'qwen3-tts-base', 'qwen3-tts-custom', 'qwen3-tts-design', 'qwen3-tts-custom-npu'}
+        embedding = {'embedding-gemma2', 'embedding-gemma2-npu'}
+        rerank = {'qwen3-reranker-0.6b'}
+        for path, expected in [
+            ('src/serving/text/inference_backend.cpp', llms),
+            ('src/ext/text.hpp', llms),
+            # Two-machine serving and the cache event routes never run on one
+            # Devlab device; one LLM covers the single-machine path beside them.
+            ('src/serving/text/tp_executor.cpp', {'flash-next-q4'}),
+            ('src/serving/api/cache_events_host.cpp', {'flash-next-q4'}),
+            ('src/serving/api/router/src/cache_events.rs', {'flash-next-q4'}),
+            ('src/ext/tts.hpp', tts | {'yue2-3b'}),  # Music returns TtsAudioBuffer.
+            ('src/ext/asr.hpp', asr),
+            ('src/ext/image.hpp', {'qwen-image-turbo'}),
+            ('src/ext/embeddings.hpp', embedding | rerank),  # Rerank documents are EmbeddingParts.
+            ('src/ext/rerank.hpp', rerank),
+            ('src/serving/embed/rerank_service.cpp', rerank),
+            ('src/serving/audio/cpp/audio_buffer.cpp', asr | tts),
+            ('src/serving/media/media_service/src/ffmpeg.rs', {'yue2-3b'}),
+            # A crate's shared files select every category of their directory.
+            ('src/serving/embed/Cargo.toml', embedding | rerank),
+            ('src/serving/embed/src/rerank/service.rs', rerank),
+            ('src/serving/vision/src/lib.rs', {'qwen-image-turbo'}),
+            ('src/ext/extension_manager/src/store.rs', {'qwen3-asr'})]:
+            with self.subTest(path=path):
+                self.assertEqual(self.models(path), expected)
 
     def test_npu_variants_run_beside_their_models(self):
         plan = self.plan('src/platform/npu/host_ops.cpp')
@@ -284,11 +432,11 @@ class PlanTest(unittest.TestCase):
         self.assertNotIn('startup.*', production['models'][0]['timing_checks'])
 
     def test_dependency_downloads_are_plan_scoped(self):
-        self.assertEqual(devlab_models.asset_keys(self.plan('src/serving/api/audio_tts_api.cpp'), self.data),
+        self.assertEqual(devlab_models.asset_keys(self.plan('src/serving/audio/src/speech.rs'), self.data),
                          ['asr', 'tts-base', 'tts-custom', 'tts-design'])
         self.assertEqual(devlab_models.asset_keys(self.plan('src/models/deepseek41flash/model.cpp'), self.data),
                          ['deepseek41', 'deepseek41-dspark'])
-        self.assertEqual(devlab_models.asset_keys(self.plan('src/serving/vision/image_service.cpp'), self.data),
+        self.assertEqual(devlab_models.asset_keys(self.plan('src/serving/vision/image_service/src/service.rs'), self.data),
                          ['image-turbo'])
         self.assertEqual(devlab_models.asset_keys(self.plan('docs/server.md'), self.data), [])
         for asset in self.data['assets'].values():
@@ -324,7 +472,7 @@ class PlanTest(unittest.TestCase):
 class ExecutionTest(unittest.TestCase):
     def test_ephemeral_download_fetches_only_selected_assets_and_checks_required_files(self):
         data = devlab_models.registry()
-        plan = devlab_plan.select(['src/serving/api/audio_asr_api.cpp'], data)
+        plan = devlab_plan.select(['src/serving/api/router/src/transcription.rs'], data)
         fetched = []
         def snapshot(**kwargs):
             fetched.append(kwargs)
@@ -344,7 +492,7 @@ class ExecutionTest(unittest.TestCase):
                     devlab_models.download(plan, Path(directory), data)
 
     def test_model_failure_does_not_hide_other_models_or_speed(self):
-        plan = devlab_plan.select(['src/serving/api/audio_asr_api.cpp', 'src/models/embedding_gemma2/model.cpp'],
+        plan = devlab_plan.select(['src/serving/api/router/src/transcription.rs', 'src/models/embedding_gemma2/model.cpp'],
                                   suites_only(devlab_models.registry()))
         plan.update(base='a'*40, head='b'*40)
         calls = []
@@ -864,13 +1012,87 @@ class GpuTestsTest(unittest.TestCase):
         self.assertFalse([model['id'] for model in plan['models'] if model.get('ctest')])
         self.assertIn('qwen27-q4', [model['id'] for model in plan['models']])
 
+    def test_gpu_test_sources_run_gpu_tests_without_suites(self):
+        data = devlab_models.registry()
+        plan = self.plan('tests/runtime/hip/arch_product_test.cpp', data=data)
+        self.assertEqual([(model['id'], model['ctest']['labels'], model['timing_checks']) for model in plan['models']],
+                         [('flash-next-q4', ['core-gpu'], [])])
+        self.assertEqual(plan['groups'], [])
+        # The labels' tests need no weights, so none download.
+        self.assertEqual(devlab_models.asset_keys(plan, data), [])
+        plan['shards'] = devlab_plan.shard(plan)
+        self.assertEqual([[(part['model'], part['groups'], part['timing'], part['ctest']) for part in row['parts']]
+                          for row in plan['shards']], [[('flash-next-q4', [], False, True)]])
+        self.assertEqual([job[1:] for job in devlab_run.jobs(plan)], [([], False, True)])
+        # Helpers of the models' weight-backed tests run those too.
+        plan = self.plan('tests/support/hip_device_buffer.hpp', data=data)
+        self.assertEqual({model['id'] for model in plan['models']}, {'flash-next-q4', 'qwen27-q4', 'embedding-gemma2'})
+        self.assertIn('qwen27', devlab_models.asset_keys(plan, data))
+        # Another path's suites and speed checks see their own paths only.
+        mixed = self.plan('tests/runtime/hip/arch_product_test.cpp', 'src/models/qwen38_flash_next/engine.cpp',
+                          'src/models/qwen3_asr/config.cpp', data=data)
+        alone = self.plan('src/models/qwen38_flash_next/engine.cpp', 'src/models/qwen3_asr/config.cpp', data=data)
+        self.assertEqual(mixed['groups'], alone['groups'])
+        flash = next(model for model in mixed['models'] if model['id'] == 'flash-next-q4')
+        self.assertEqual(flash['ctest']['labels'], ['core-gpu', 'qwen38-flash-next-gpu'])
+        self.assertNotIn('gpu_tests_only', flash)
+
+    def test_shared_qwen_code_runs_its_users_gpu_tests(self):
+        self.assertEqual(self.labels('src/families/qwen/draft_vocab/draft_vocab.hpp'), {
+            'flash-next-q4': ['qwen38-flash-next-gpu'], 'qwen27-q4': ['qwen27b-gpu'],
+            'qwen4-35b-a3b-q4': ['qwen4-35b-a3b-gpu']})
+        self.assertEqual(self.labels('src/families/qwen/eager/eager_ops.hip'), {'qwen-image-turbo': ['qwen-image-gpu']})
+
+    def test_every_core_gpu_test_source_directory_runs_them(self):
+        root = devlab_models.HERE.parents[1]
+        for listing in sorted((root / 'tests').rglob('CMakeLists.txt')):
+            if 'core-gpu' in listing.read_text(encoding='utf-8'):
+                path = listing.relative_to(root).as_posix()
+                with self.subTest(path=path):
+                    self.assertIn('core-gpu', self.labels(path).get('flash-next-q4', []))
+
+    def test_gpu_tests_only_rules_need_a_group(self):
+        data = devlab_models.registry()
+        rules = [{**rule, 'owners': ['qwen3-asr']} if rule['id'] == 'core-gpu-tests' else rule for rule in data['rules']]
+        with patch('devlab_models.json.loads', return_value={**data, 'rules': rules}):
+            with self.assertRaisesRegex(ValueError, 'core-gpu-tests: qwen3-asr has no CTest group'):
+                devlab_models.registry()
+
+    def test_a_gpu_tests_only_model_reports_its_tests(self):
+        import devlab_merge
+        plan = self.plan('tests/runtime/hip/arch_product_test.cpp', data=devlab_models.registry())
+        plan['shards'] = devlab_plan.shard(plan)
+        self.assertEqual(len(plan['shards']), 1)
+        observed = {'labels': ['core-gpu'], 'status': 'passed', 'tests': [
+            {'name': 'arch_product_test', 'status': 'passed', 'seconds': 1.0}]}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            shard = root / 'in/shards' / plan['shards'][0]['id']
+            shard.mkdir(parents=True)
+            (shard / 'summary.json').write_text(json.dumps({'status': 'passed', 'groups': [], 'models': [
+                {'id': 'flash-next-q4', 'correctness': 'passed', 'timing': 'skipped', 'ctest': observed}]}))
+            merged = devlab_merge.merge(plan, root / 'in', root / 'out')
+            self.assertEqual(merged['status'], 'passed')
+            args = SimpleNamespace(authorize='success', smoke='success', benchmark=False,
+                                   results=root / 'out', run_url='https://run')
+            state, description, comment = report.render_models(args, plan, merged)
+            self.assertEqual(state, 'success')
+            self.assertEqual(description, 'GPU tests passed on 1 selected models; no suites or speed checks needed')
+            self.assertIn('Only GPU tests', comment)
+            self.assertIn('1 passed', comment)
+            self.assertNotIn('missing', comment)
+            # A shard that never reported still fails.
+            shutil.rmtree(shard)
+            merged = devlab_merge.merge(plan, root / 'in', root / 'out')
+            self.assertEqual(report.render_models(args, plan, merged)[0], 'error')
+
     def test_one_shard_runs_the_tests_where_the_weights_are(self):
         plan = self.plan(self.QWEN27)
         parts = [part for row in devlab_plan.shard(plan) for part in row['parts'] if part.get('ctest')]
         self.assertEqual([part['model'] for part in parts], ['qwen27-q4'])
 
-    def run_shard(self, status):
-        plan = self.plan(self.QWEN27)
+    def run_shard(self, status, path=QWEN27):
+        plan = self.plan(path)
         plan['shards'] = devlab_plan.shard(plan)
         row = next(row for row in plan['shards'] if any(part.get('ctest') for part in row['parts']))
         calls, order = [], []
@@ -880,7 +1102,9 @@ class GpuTestsTest(unittest.TestCase):
             if args[1].endswith('ctest_bundle.py'):
                 order.append('ctest')
                 output.mkdir(parents=True)
-                (output / 'results.json').write_text(json.dumps({'status': status, 'tests': [
+                # As ctest_bundle.py: skipped tests alone do not fail a run.
+                (output / 'results.json').write_text(json.dumps({
+                    'status': 'failed' if status == 'failed' else 'passed', 'tests': [
                     {'name': 'qwen27.target', 'status': status, 'seconds': 1.0, 'log_tail': 'boom'},
                     {'name': 'qwen27.draft', 'status': 'skipped', 'seconds': 1.0}]}))
             elif args[1].endswith('phases.py'):
@@ -927,6 +1151,15 @@ class GpuTestsTest(unittest.TestCase):
         self.assertIn('`qwen27.target` failed', text)
         self.assertIn('boom', text)
         self.assertIn('1 skipped (`qwen27.draft`)', text)
+
+    def test_skipped_tests_alone_do_not_pass_a_gpu_tests_only_model(self):
+        path = 'tests/runtime/hip/arch_product_test.cpp'
+        item = self.run_shard('passed', path)[1]['models'][0]
+        self.assertEqual((item['correctness'], item['ctest']['status']), ('passed', 'passed'))
+        item = self.run_shard('skipped', path)[1]['models'][0]
+        self.assertEqual((item['correctness'], item['ctest']['status']), ('error', 'error'))
+        # Other models have their suites as evidence.
+        self.assertEqual(self.run_shard('skipped')[1]['models'][0]['correctness'], 'passed')
 
     def test_missing_results_never_pass(self):
         import devlab_merge
@@ -1146,7 +1379,7 @@ class TimingTest(unittest.TestCase):
             self.assertIn('— → 120 ms', comment)
 
     def test_report_does_not_pass_missing_models_or_speed(self):
-        plan = devlab_plan.select(['src/serving/api/audio_asr_api.cpp'], without_npu(devlab_models.registry()))
+        plan = devlab_plan.select(['src/serving/api/router/src/transcription.rs'], without_npu(devlab_models.registry()))
         plan.update(base='a'*40, head='b'*40)
         row = {**plan['groups'][0], 'status': 'passed'}
         summary = {'groups': [row], 'models': [{'id': 'qwen3-asr', 'correctness': 'passed', 'timing': 'passed'}]}

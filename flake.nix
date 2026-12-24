@@ -226,6 +226,7 @@
             files = [
               ".clang-format"
               "CMakeLists.txt"
+              "CMakePresets.json"
               "rust-toolchain.toml"
               "Cargo.toml"
               "Cargo.lock"
@@ -238,17 +239,20 @@
               "tools/bench/speculative-corpus.py"
             ];
             # The README memory column the infrastructure generator checks
-            # comes from each model's benchmarks.json.
-            patterns = [ "docs(/internal(/models(/[^/]+(/benchmarks\\.json)?)?)?)?" ];
+            # comes from each model's benchmarks.json; the release page also
+            # reads those of the Loom packages.
+            patterns = [ "docs(/internal(/(models|loom)(/[^/]+(/benchmarks\\.json)?)?)?)?" ];
           };
 
           benchmarksSource = mkFilteredSource {
             directories = [
+              "docs/internal/loom"
               "docs/internal/models"
               "schemas"
               "tools/gufo"
             ];
             files = [
+              "tests/functional/fixtures/audio/clear-english-voice.wav"
               "tests/tools/benchmarks_test.py"
               "tools/ci/check-benchmarks.py"
             ];
@@ -350,9 +354,15 @@
                 "tests/tools/check_rust_workspace_test.py"
                 "tools/ci/check-rust-abi.py"
                 "tests/tools/check_rust_abi_test.py"
+                "src/cli/program_host.hpp"
                 # Read by the gufo-eval tests.
                 "tests/fixtures/eval/antirez-ds4.json"
                 "tests/tooling/eval/extractor-fixtures.json"
+                # Read by the gufo-http tests.
+                "tests/fixtures/multipart/curl.form"
+                "tests/fixtures/multipart/go.form"
+                "tests/fixtures/multipart/node.form"
+                "tests/fixtures/multipart/requests.form"
               ] ++ builtins.concatMap (parent: map (name: "${parent}/${name}/Cargo.toml") (builtins.filter
                 (name: builtins.pathExists (./. + "/${parent}/${name}/Cargo.toml"))
                 (builtins.attrNames (builtins.readDir (./. + "/${parent}")))))
@@ -476,6 +486,26 @@
             echo "PASS: Documentation check clean" > $out/result.txt
           '';
 
+          devlabRulesCheck = pkgsSys.runCommand "check-devlab-rules" {
+            nativeBuildInputs = [ pkgsSys.python3 ];
+            src = self;
+          } ''
+            cd "$src"
+            mkdir -p $out
+            python3 -B tools/ci/check-devlab-rules.py
+            echo "PASS: Every tracked file has a Devlab rule" > $out/result.txt
+          '';
+
+          cacheWorkflowsCheck = pkgsSys.runCommand "check-cache-workflows" {
+            nativeBuildInputs = [ pkgsSys.python3 ];
+            src = self;
+          } ''
+            cd "$src"
+            mkdir -p $out
+            python3 -B tests/tools/cache_workflows_test.py
+            echo "PASS: Workflows follow the cache budget" > $out/result.txt
+          '';
+
           benchmarksCheck = pkgsSys.runCommand "check-benchmarks" {
             nativeBuildInputs = [ pkgsSys.python3 pkgsSys.git ];
             src = benchmarksSource;
@@ -529,8 +559,12 @@
 
           # As mkRustCheck: compileOnly builds both trees with the check's
           # compiler, flags and paths, so its ccache entries are the check's.
-          mkTestCheck = { compileOnly ? false }: pkgsSys.runCommand
-            (if compileOnly then "check-tests-compile" else "check-tests") {
+          # sanitizer: the cpu-sanitizer preset's build and the same tests,
+          # which .github/workflows/sanitizer.yml runs every night. Line tables
+          # alone (-g1) serve its reports and keep the build tree at 11 GB, of
+          # the 14 GB a hosted machine guarantees; full debug info takes 12.6 GB.
+          mkTestCheck = { compileOnly ? false, sanitizer ? false }: pkgsSys.runCommand
+            (if sanitizer then "check-tests-sanitizer" else if compileOnly then "check-tests-compile" else "check-tests") {
             nativeBuildInputs = [
               pkgsSys.stdenv.cc
               pkgsSys.ccache
@@ -588,23 +622,29 @@
             fi
 
             mkdir -p build && cd build
-            cmake "$src" -GNinja $ccache_launcher -DCMAKE_BUILD_TYPE=RelWithDebInfo -DBUILD_TESTING=ON -DENGINE_ENABLE_HIP=OFF
+            cmake "$src" -GNinja $ccache_launcher ${
+              if sanitizer then "-DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_FLAGS_DEBUG=-g1 -DGUFO_ENABLE_SANITIZERS=ON" else "-DCMAKE_BUILD_TYPE=RelWithDebInfo"
+            } -DBUILD_TESTING=ON -DENGINE_ENABLE_HIP=OFF
             cmake --build . --parallel "$NIX_BUILD_CORES"
+          '' + pkgsSys.lib.optionalString sanitizer ''
+            # UBSan only prints by default; a finding must fail its test.
+            export ASAN_OPTIONS=detect_stack_use_after_return=1
+            export UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1
           '' + pkgsSys.lib.optionalString (!compileOnly) ''
             test_jobs="$NIX_BUILD_CORES"
             if [[ "$test_jobs" -eq 0 || "$test_jobs" -gt 4 ]]; then test_jobs=4; fi
             # benchmarks_test reads every model's results under docs/, which
             # this source leaves out so that doc edits do not rebuild the tests;
             # checks.benchmarks runs it on those files.
-            ctest --output-on-failure --parallel "$test_jobs" --timeout 120 \
+            ctest --output-on-failure --parallel "$test_jobs" --timeout ${if sanitizer then "1800" else "120"} \
               --label-exclude h3-qualification --exclude-regex '^(serving_bench_test|benchmarks_test)$'
 
             # Build the real CPU lock-mode executable, using the same source
             # and toolchain. This does not replace shipped HIP qualification.
-          '' + ''
+          '' + pkgsSys.lib.optionalString (!sanitizer) ''
             cmake "$src" -B ../lock-build -GNinja $ccache_launcher -DCMAKE_BUILD_TYPE=RelWithDebInfo -DBUILD_TESTING=OFF -DENGINE_ENABLE_HIP=OFF -DGUFO_EXTENSIONS_FROM_LOCK=ON
             cmake --build ../lock-build --target gufo --parallel "$NIX_BUILD_CORES"
-          '' + pkgsSys.lib.optionalString (!compileOnly) ''
+          '' + pkgsSys.lib.optionalString (!compileOnly && !sanitizer) ''
             ../lock-build/gufo diagnose --section extensions --json
             ../lock-build/gufo --version | grep -Fx 'Extension selection: lock'
           '' + ''
@@ -785,6 +825,8 @@
           static-analysis = staticAnalysisCheck;
           dependency-inventory = dependencyInventoryCheck;
           docs = docsCheck;
+          devlab-rules = devlabRulesCheck;
+          cache-workflows = cacheWorkflowsCheck;
           benchmarks = benchmarksCheck;
           h3-manifest = h3ManifestCheck;
           h3-quality = h3QualityCheck;
@@ -793,6 +835,8 @@
           # Compiler-cache warmers, outside `nix flake check`; see packages.
           rust-compile = mkRustCheck { compileOnly = true; };
           tests-compile = mkTestCheck { compileOnly = true; };
+          # Nightly, outside `nix flake check`; see packages.
+          tests-sanitizer = mkTestCheck { sanitizer = true; };
           model-sync =
             assert import ./.devops/nix/model-sync-tests.nix {
               pkgs = pkgsSys;
@@ -869,7 +913,7 @@
       checks = forAllSystems (system:
         builtins.removeAttrs allChecks.${system} [
           "h3-manifest" "h3-quality" "h3-ml-quality" "static-analysis"
-          "rust-compile" "tests-compile"
+          "rust-compile" "tests-compile" "tests-sanitizer"
         ]);
 
       packages = forAllSystems (
@@ -886,6 +930,8 @@
           # to Cachix: no workflow that pushes builds them.
           check-rust-compile = allChecks.${system}.rust-compile;
           check-tests-compile = allChecks.${system}.tests-compile;
+          # check-tests with AddressSanitizer and UndefinedBehaviorSanitizer.
+          check-tests-sanitizer = allChecks.${system}.tests-sanitizer;
           # Official artifacts select this output from a tagged source. The
           # default package remains visibly developmental on moving branches.
           release = base.override { inherit releaseVersion; extensionsFromLock = true; };

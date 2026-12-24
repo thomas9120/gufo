@@ -1,3 +1,4 @@
+#include "src/serving/launch/loading_responder.hpp"
 #include "tests/serving/api/http_server_test_helpers.hpp"
 #include "tests/support/doctest.hpp"
 
@@ -191,18 +192,6 @@ TEST_CASE("TestCompatibilityUtf8") {
   }
 }
 
-TEST_CASE("TestQueryParameters") {
-  gufo::server::HttpRequest request;
-  request.query = "notafter=wrong&note=after=wrong&after=right+value%26x";
-  assert(request.query_param("after") == "right value&x");
-  request.query = "notafter=wrong&note=after=wrong";
-  assert(request.query_param("after").empty());
-  request.query = "%61fter=encoded&broken=%xz&empty";
-  assert(request.query_param("after") == "encoded");
-  assert(request.query_param("broken") == "%xz");
-  assert(request.query_param("empty").empty());
-}
-
 // Stops the thread that writes a request's completion record, which the
 // server emits after the response is on the wire. This holds a worker in its
 // closing phase for as long as the test wants. The gate blocks while the
@@ -288,10 +277,9 @@ TEST_CASE("TestConnectionLimitIgnoresClosingConnections") {
     assert(refusal.find("connection limit reached") != std::string::npos);
     net::CloseSocket(refused);
 
-    const std::string request =
-        "POST /echo HTTP/1.1\r\nContent-Length: 4\r\n\r\nping";
-    SendAll(answered, request);
-    assert(ReadFramedResponse(answered).ends_with("ping"));
+    server.backend->token_ids = {1};
+    SendAll(answered, TokenizeRequest("ping"));
+    ExpectStatus(ReadFramedResponse(answered), 200);
     // The response is complete but the server has not closed the connection:
     // its worker is parked writing the completion record.
     assert(gate.WaitUntilHeld());
@@ -316,7 +304,7 @@ TEST_CASE("TestConnectionLimitIgnoresClosingConnections") {
 // sleep, no handler, no timer. The caller closes `held` when done.
 void HoldEveryLane(RunningServer& server, std::vector<net::Socket>& held) {
   const std::string in_flight =
-      "POST /echo HTTP/1.1\r\nContent-Length: 4096\r\n\r\npin";
+      "POST /tokenize HTTP/1.1\r\nContent-Length: 4096\r\n\r\npin";
   for (std::size_t lane = 0; lane < 16; ++lane) {
     const net::Socket socket = server.Connect();
     SendAll(socket, in_flight);
@@ -336,7 +324,8 @@ TEST_CASE("TestHealthAnswersWhileAllLanesAreHeld") {
   // a fresh connection is refused. Without this proof, a change that simply
   // lifted the connection limit would pass the health assert below.
   ExpectStatus(
-      server.Send("POST /echo HTTP/1.1\r\nContent-Length: 4\r\n\r\nping"), 503);
+      server.Send("POST /tokenize HTTP/1.1\r\nContent-Length: 4\r\n\r\nping"),
+      503);
   // The device-free liveness route answers 200 on its own fresh connection.
   const auto health = server.Send("GET /health HTTP/1.1\r\n\r\n");
   ExpectStatus(health, 200);
@@ -393,25 +382,24 @@ TEST_CASE("TestSaturatedHealthAnswerMatchesIdle") {
   }
 }
 
-// The transport's `LIVENESS_PATHS` (connection.rs) restates the dispatcher's
-// health alias list, and its `LIVENESS_REPLY_MAX` restates
-// `GUFO_HTTP_LIVENESS_REPLY_MAX`. There is no shared header between a Rust
-// const and a C++ route table, so both duplications are pinned by behavior
-// instead: with every lane held, each alias the dispatcher answers must answer
-// 200 off the liveness lane and each path it does not must keep the refusal, so
-// a list that drifts fails here; and every answer the lane can produce must fit
-// the cap the transport sizes its buffer with, which is the byte account no
-// hand-counted arithmetic can keep honest.
+// The transport's `LIVENESS_PATHS` (connection.rs) restates the router's health
+// aliases (router/src/app.rs), and behavior pins the two together: with every
+// lane held, each alias the router answers must answer 200 off the liveness
+// lane and each path it does not must keep the refusal, so a list that drifts
+// fails here. The lane writes without a stall timeout, so every answer must be
+// small enough for the socket buffer to take whole.
+constexpr std::size_t kSocketBufferSafe = 1024;
+
 TEST_CASE("TestSaturatedLivenessMatchesTheAliasListAndReplyCap") {
   RunningServer server;
   std::vector<net::Socket> held;
   HoldEveryLane(server, held);
-  // The four aliases of the dispatcher's health branch (api_routes.cpp).
+  // The four aliases of the health route (router/src/app.rs).
   for (const std::string path : {"/", "/health", "/v1/health", "/healthz"}) {
     const auto response = server.Send("GET " + path + " HTTP/1.1\r\n\r\n");
     ExpectStatus(response, 200);
     assert(response.ends_with(R"({"status":"ok"})"));
-    assert(response.size() < GUFO_HTTP_LIVENESS_REPLY_MAX);
+    assert(response.size() < kSocketBufferSafe);
   }
   // Readiness is not liveness: it reads service state only the handler can
   // see, so it stays on the refusal even though it is a health-shaped GET.
@@ -437,7 +425,7 @@ TEST_CASE("TestSaturatedLivenessMatchesTheAliasListAndReplyCap") {
   const auto lost = lost_server.Send("GET /health HTTP/1.1\r\n\r\n");
   ExpectStatus(lost, 503);
   assert(lost.find("\"status\":\"device_lost\"") != std::string::npos);
-  assert(lost.size() < GUFO_HTTP_LIVENESS_REPLY_MAX);
+  assert(lost.size() < kSocketBufferSafe);
   for (const net::Socket socket : held) {
     net::CloseSocket(socket);
   }
@@ -466,16 +454,14 @@ TEST_CASE("TestKeepAlive") {
   ExpectStatus(ReadFramedResponse(fd, buffered), 200);
   // A request body is consumed exactly: bytes past Content-Length belong to
   // the next pipelined request.
-  const std::string pipelined_post =
-      "POST /echo HTTP/1.1\r\nContent-Length: 4\r\n\r\nping" + health;
-  SendAll(fd, pipelined_post);
-  assert(ReadFramedResponse(fd, buffered).ends_with("ping"));
+  server.backend->token_ids = {1};
+  SendAll(fd, TokenizeRequest("ping") + health);
+  ExpectStatus(ReadFramedResponse(fd, buffered), 200);
+  assert(server.backend->tokenized_text == "ping");
   ExpectStatus(ReadFramedResponse(fd, buffered), 200);
   // A chunked streaming response ends at its zero-length chunk without closing
   // the connection, so the next request runs on the same socket.
-  const std::string streaming =
-      "POST /stream HTTP/1.1\r\nContent-Length: 0\r\n\r\n";
-  SendAll(fd, streaming);
+  SendAll(fd, StreamRequest());
   std::string streamed;
   char stream_buffer[256];
   while (!streamed.ends_with("0\r\n\r\n")) {
@@ -532,12 +518,10 @@ TEST_CASE("TestForwardedClientPerRequest") {
   std::string buffered;
   for (const char* client : {"198.51.100.1", "198.51.100.2"}) {
     const std::string request =
-        "GET /peer HTTP/1.1\r\nX-Forwarded-For: " + std::string(client) +
-        "\r\n\r\n";
+        HelloRequest("X-Forwarded-For: " + std::string(client) + "\r\n");
     SendAll(fd, request);
-    const auto response = ReadFramedResponse(fd, buffered);
-    ExpectStatus(response, 200);
-    assert(response.substr(response.find("\r\n\r\n") + 4) == client);
+    ExpectStatus(ReadFramedResponse(fd, buffered), 200);
+    assert(server.backend->LastCall().client_id == client);
   }
   net::CloseSocket(fd);
 }
@@ -608,23 +592,6 @@ TEST_CASE("TestKeepAliveIdleTimeoutSparesFirstRequest") {
   net::CloseSocket(fd);
 }
 
-// A stream that fails without a protocol error stays unterminated, so the
-// connection must close at once instead of waiting for the idle timeout.
-TEST_CASE("TestKeepAliveClosesUnterminatedStream") {
-  RunningServer server({.keep_alive = true,
-                        .keep_alive_idle_timeout = std::chrono::seconds(30)});
-  const net::Socket fd = server.Connect();
-  const std::string failing =
-      "POST /stream HTTP/1.1\r\nContent-Length: 1\r\n\r\nx";
-  SendAll(fd, failing);
-  (void)net::SetSocketTimeouts(fd, 5'000);
-  std::string streamed;
-  assert(ReadsToClose(fd, streamed));
-  ExpectStatus(streamed, 200);
-  assert(!streamed.ends_with("0\r\n\r\n"));
-  net::CloseSocket(fd);
-}
-
 // A connection holding a pipelined request is serving, not idle: it counts
 // toward the limit and is never evicted for a new client.
 TEST_CASE("TestKeepAlivePipelinedConnectionCounts") {
@@ -638,7 +605,7 @@ TEST_CASE("TestKeepAlivePipelinedConnectionCounts") {
   ExpectStatus(ReadFramedResponse(fd, buffered), 200);
   const net::Socket next = server.Connect();
   const std::string busy =
-      "POST /echo HTTP/1.1\r\nContent-Length: 4\r\n\r\nping";
+      "POST /tokenize HTTP/1.1\r\nContent-Length: 4\r\n\r\nping";
   SendAll(next, busy);
   ExpectStatus(ReadFramedResponse(next), 503);
   net::CloseSocket(next);
@@ -654,10 +621,9 @@ TEST_CASE("TestKeepAliveStreamingConnectionCounts") {
   RunningServer server({.max_connections = 1,
                         .keep_alive = true,
                         .keep_alive_idle_timeout = std::chrono::seconds(30)});
+  server.backend->hold_stream = true;
   const net::Socket fd = server.Connect();
-  const std::string request =
-      "POST /sse-held HTTP/1.1\r\nContent-Length: 0\r\n\r\n";
-  SendAll(fd, request);
+  SendAll(fd, StreamRequest());
   std::string streamed;
   const auto read_until = [&](std::string_view marker) {
     while (streamed.find(marker) == std::string::npos) {
@@ -667,17 +633,17 @@ TEST_CASE("TestKeepAliveStreamingConnectionCounts") {
       streamed.append(buffer, static_cast<std::size_t>(count));
     }
   };
-  read_until("data: first\n\n");
+  read_until(kFirstPiece);
   ExpectStatus(streamed, 200);
 
   const net::Socket next = server.Connect();
   const std::string busy =
-      "POST /echo HTTP/1.1\r\nContent-Length: 4\r\n\r\nping";
+      "POST /tokenize HTTP/1.1\r\nContent-Length: 4\r\n\r\nping";
   SendAll(next, busy);
   ExpectStatus(ReadFramedResponse(next), 503);
   net::CloseSocket(next);
 
-  server.held_stream.release();
+  server.backend->held_stream.release();
   read_until("0\r\n\r\n");
   assert(streamed.find("data: [DONE]\n\n") != std::string::npos);
   net::CloseSocket(fd);
@@ -695,7 +661,7 @@ TEST_CASE("TestKeepAliveCloseDecisions") {
     const net::Socket fd = server.Connect();
     SendAll(fd, first);
     std::string buffered;
-    if (first.starts_with("POST /stream")) {
+    if (first == StreamRequest()) {
       // Chunked: the zero-length chunk ends the response.
       char byte = 0;
       while (!buffered.ends_with("0\r\n\r\n")) {
@@ -746,11 +712,14 @@ TEST_CASE("TestKeepAliveCloseDecisions") {
       "websocket\r\n\r\n");
   assert(upgrade_closed);
   assert(upgrade.find("Connection: close") != std::string::npos);
-  const auto [bad_closed, bad] = closes("POST /echo HTTP/1.1 extra\r\n\r\n");
+  const auto [bad_closed, bad] =
+      closes("POST /tokenize HTTP/1.1 extra\r\n\r\n");
   assert(bad_closed);
   ExpectStatus(bad, 400);
-  assert(
-      reusable("POST /stream HTTP/1.1\r\nContent-Length: 8\r\n\r\nreported"));
+  // This generation fails after its first piece, which the stream reports.
+  server.backend->failure = 6;
+  assert(reusable(StreamRequest()));
+  server.backend->failure = 0;
   // HTTP/1.0 asks for reuse explicitly; its response is length-delimited.
   assert(reusable("GET /health HTTP/1.0\r\nConnection: keep-alive\r\n\r\n"));
 }

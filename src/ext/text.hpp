@@ -251,10 +251,11 @@ struct TextRunnerCapabilities {
   /// Boundaries one PrefillThrough call may capture in place.
   std::size_t max_in_pass_checkpoints{1};
   /// Without multi_token_decode, the host still decodes a request through
-  /// DecodeStep when its sampler has a constraint and draws no random
-  /// numbers (greedy), unless other requests decode beside it: the runner
-  /// may then return several tokens per step, for example grammar-forced
-  /// tokens verified in one pass. Its other requests keep one-token steps.
+  /// DecodeStep when its sampler has a constraint, unless other requests
+  /// decode beside it: the runner may then return several tokens per step,
+  /// for example grammar-forced tokens verified in one pass. A seeded
+  /// request must return the tokens of one-token steps, since it can switch
+  /// between the two. Requests without a constraint keep one-token steps.
   bool constrained_multi_token_decode{false};
 };
 
@@ -270,8 +271,14 @@ struct TextRunnerDescriptor {
   sampling::TextModelPreset sampling_preset{
       sampling::TextModelPreset::kUnspecified};
   /// Prompt scheduling beside other sessions' decoding. Required: the host
-  /// rejects a runner that leaves `pass_tokens` (or any field) zero.
+  /// rejects a runner that leaves `pass_tokens`, `max_layer_groups` or
+  /// `max_yield_decode_width` zero.
   TextSchedulingProfile scheduling{};
+  /// Tokens a step drafts at most, from a runner that chooses its drafter
+  /// itself (a model package that brings one drafts without --speculative);
+  /// zero when that runner does not draft. Missing: the speculative options
+  /// the runner was created with say it.
+  std::optional<std::uint32_t> draft_limit;
 };
 
 /// Experimental: a runner that streams mixture-of-experts weights through
@@ -363,6 +370,7 @@ struct TextRunnerNgramRows {
 
 struct TextDecodeSelection {
   bool stop{false};
+  /// The selected token; with `stop`, the one that ended the response.
   TextRunnerToken token{0};
   std::string piece;
   std::optional<sampling::TokenLogprobs> logprobs;
@@ -379,6 +387,9 @@ struct TextDecodeStep {
   std::optional<sampling::TokenLogprobs> terminal_logprobs;
   TextExecutionPlan execution_plan{};
   std::exception_ptr failure{};
+  /// With `stop`: the token that ended the response, for the request log. Unset
+  /// when the runner does not say.
+  std::optional<TextRunnerToken> stop_token;
 };
 
 class TextRunnerState : public ContinuationState {
@@ -613,6 +624,10 @@ struct TextLoraRegistration {
   /// Nonfatal registration findings for the host log, such as a steering
   /// vector's mismatched model hint.
   std::vector<std::string> warnings;
+  /// With this LoRA as the sole registration, ready text-only requests
+  /// may decode together at different scales, including stock. Cache
+  /// identity and installation still follow the exact selection.
+  bool mixed_decode{false};
 };
 
 struct TextLoraTerm {
@@ -717,6 +732,31 @@ public:
   /// overrides this need not override ToolFormat(). The host rejects a runner
   /// whose identity is neither built in nor registered at load.
   [[nodiscard]] virtual std::string ToolDialectId() const;
+  /// Whether the grammar the host binds to `request` holds the model to the
+  /// declared types of its tools' arguments. The response parsers then reject
+  /// a call with a value that fits none of them. A runner that releases the
+  /// grammar (BuildConstraintVocabulary), such as one whose model returns no
+  /// logits, returns false: the parsers keep such a value as the model wrote
+  /// it, buffered and streamed alike, a JSON value as JSON and other text as a
+  /// string.
+  [[nodiscard]] virtual bool EnforcesToolArguments(
+      const ChatRequest& request) const {
+    static_cast<void>(request);
+    return true;
+  }
+  /// Why this model cannot honor what `request` asks for, or empty. The server
+  /// asks before generating, counting a chat's tokens or rendering its prompt,
+  /// and answers 400 with it, so a client never mistakes ignored options for
+  /// honored ones. `sampling` holds the controls the request set itself; those
+  /// left at the server's defaults are neutral, as all are when counting or
+  /// rendering. A raw completion passes a request without messages.
+  [[nodiscard]] virtual std::string UnsupportedReason(
+      const ChatRequest& request,
+      const sampling::SamplingConfig& sampling) const {
+    static_cast<void>(request);
+    static_cast<void>(sampling);
+    return {};
+  }
   [[nodiscard]] std::shared_ptr<const sampling::TokenConstraint> BindConstraint(
       std::shared_ptr<const sampling::JsonConstraint> grammar) const;
   std::size_t PrepareConstraintVocabulary() const;

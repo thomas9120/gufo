@@ -648,7 +648,22 @@ model's output sample rate (24 kHz for Qwen3-TTS).
 `GET /v1/audio/speech/stream` upgrades to the vLLM-Omni incremental-text
 WebSocket protocol. [TTS streaming examples](../models/qwen3-tts.md#sampling)
 cover per-session configuration, audio events and optional sentence/clause
-segmentation. Output streaming does not change model prompt construction.
+segmentation. Without segmentation, a streamed utterance on a concurrent
+runner that reports `SupportsTextStreaming()` passes the text deltas to one
+running synthesis (`SynthesisRequest::next_text`) instead of waiting for
+`input.done`; behind the one-at-a-time gate that wait would hold every other
+request. Qwen3-TTS then uses the dual-track prompt, cuts the text only where
+no token can span the cut and projects each text token alone, so the codes do
+not depend on how the text arrived (they differ from the HTTP prompt's). A
+slot waiting for text sits out of the batch. Live requests leave one slot for
+the rest and have their own queue bound; `--max-connections` still bounds
+live sessions together with every other connection. The session's
+16384-byte utterance cap bounds the queued text. Qwen3-TTS fails a live
+request that gets no text for 10 seconds (before its first word, while
+queued or while its slot waits), or whose speech ends (EOS or
+`max_new_tokens`) before text it has received; the synthesis thread then
+reports the error itself and closes the socket (1011). Otherwise output
+streaming does not change model prompt construction.
 HTTP/1.1 streams use chunked transfer encoding; failed generation omits the
 terminal chunk so clients can detect truncated audio. SSE also reports an error
 event, while WebSocket speech reports an error without `audio.done`.
@@ -799,7 +814,9 @@ documented by the model's provider (for example the LFM3-Audio extension).
 `POST /v1/systemone` (`gufo serve decision`) answers one JSON decision
 request with the loaded model; a `model` field, when present, must name it.
 Malformed JSON and requests the model rejects return 400, and requests are
-serialized over the one loaded model.
+serialized over the one loaded model. A request whose client disconnects while
+it waits for its turn never reaches the model and is recorded as 499
+`cancelled`; one that already runs finishes.
 
 The MiniMax H3 subset follows the asynchronous OpenAI-style video resource
 shape and is versioned independently as `gufo.video-api.v1`. Its frozen
@@ -808,8 +825,9 @@ presets and numerical qualification are documented in the
 Create requests accept both `application/json` and OpenAI-client-compatible
 `multipart/form-data`; duplicate form fields, malformed boundaries, unsupported
 media types, and reference-image parts fail explicitly.
-`src/protocol/video_request` decodes the body; C++ keeps the preset,
-output-format and keyframe checks, which need the provider.
+`src/protocol/video_request` decodes the body and the video route in
+`src/serving/api/router` checks the output format; it asks the C++ provider
+about the preset, its parameters and the keyframes.
 Optional `first_frame` and `last_frame` anchors condition generation on a
 keyframe, alone or together: a base64 PNG, JPEG or WebP data URL in JSON, or a
 file part in multipart. Remote URLs are not fetched. With an anchor, `size`
@@ -845,10 +863,11 @@ atomic publication.
 (`examples/server/routes_sdapi.cpp`), so A1111 clients such as Open WebUI
 (image engine "Automatic1111"), SillyTavern ("Stable Diffusion WebUI") and
 llama-swap setups written for sd.cpp work unchanged. It is a separate API
-layer (`src/serving/api/sdapi.cpp`) with its own schema, responses and errors;
-it shares only the `ImageService` (`image_service.cpp`), its generation loop
-and the Rust request decoder (`src/protocol/image_request`, with separate
-`openai.rs` and `sdapi.rs` modules) with the OpenAI routes (`image_api.cpp`).
+layer (`src/serving/api/router/src/sdapi.rs`) with its own schema, responses and errors;
+it shares only the image service (`src/serving/vision/image_service`) with its
+generation loop, the image inputs and adapters (`painter.rs`) and the request
+decoder (`src/protocol/image_request`, with separate `openai.rs` and `sdapi.rs`
+modules) with the OpenAI routes (`images.rs`).
 Neither API reads the other's
 fields: `cfg_scale` or `lora` on `/v1/images/*`, and `guidance_scale`,
 `loras` or `size` on `/sdapi/v1/*`, are unknown fields and ignored.
@@ -902,7 +921,8 @@ most 10 in magnitude.
 
 Errors are `{"error": message}`: 400 for invalid requests, 405 for the wrong
 method, 404 for other `/sdapi/v1/` paths, 503 when the request does not fit
-into free GPU memory and 500 for generation failures.
+into free GPU memory and 500 for generation failures. A 503 because the GPU was
+lost adds `"status": "device_lost"`.
 
 Discovery answers what A1111 clients read before generating:
 `GET /sdapi/v1/options` returns `{"samples_format": "png",
@@ -1492,8 +1512,8 @@ first is primary. Text routes report the ID the request named; the other
 modalities report the primary ID, with video aliases acting as the root
 `minimax-h3`. Every `gufo serve` modality accepts the repeated option, so
 llama-swap `aliases:` entries can reach the process unchanged.
-Requests naming another model return 404, except on audio and video routes,
-which answer `400 invalid_model`. On text, embedding and rerank routes, a
+Requests naming another model return 404, except on transcription, speech and
+`/v1/videos`, which answer `400 invalid_model`. On text, embedding and rerank routes, a
 missing or empty `model` selects the primary ID, as in llama-server.
 
 ## Errors
@@ -1503,10 +1523,9 @@ Return an OpenAI-style error object:
 ```json
 {
   "error": {
-    "message": "Unsupported field: logit_bias",
+    "message": "request field 'logit_bias' is not supported",
     "type": "invalid_request_error",
-    "param": "logit_bias",
-    "code": "unsupported_parameter"
+    "code": "unsupported_sampling"
   }
 }
 ```
@@ -2000,6 +2019,14 @@ loss permanent for the process:
 - `gufo serve embedding` probes the same way after a failed device batch. It
   logs `event=device_lost` once, and its failing and later `/v1/embeddings`
   requests return 503 `device_lost`;
+- `gufo serve image` relies on the model's runner, which reports the loss after
+  a failed request (`ImageRunner::DeviceLost`). It logs
+  `event=device_lost remedy=restart reason=<driver error>` once. That request,
+  the ones waiting for the model and later ones return 503 `device_lost`, and
+  only the first reached the runner: `/v1/images/generations` and
+  `/v1/images/edits` carry it as the error's `code`, `/sdapi/v1/txt2img` and
+  `/sdapi/v1/img2img` as `status` beside their `error` string. A request refused
+  with 400 and one whose images were finished keep their answer;
 - `gufo serve` logs `event=device_lost_shutdown`, runs the `SIGTERM` shutdown
   and exits with status 75 (`EX_TEMPFAIL`), also when an external `SIGTERM`
   stops it after the loss. Teardown can block on the dead device, so the
@@ -2070,11 +2097,11 @@ a restart is the only recovery.
 names are stable; the runner contracts live in
 `gufo/ext/experimental/{audio_generation,frame_postprocess,object_generation}.hpp`
 and the routes, fields and job objects may change in any release. The
-launcher (`src/serving/media/media_serve_launch.cpp`) picks the first built,
+launcher (`src/serving/media/media_service`) picks the first built,
 available provider of the capability whose probe claims `--model`, and fails
-with exit status 2 when none does. `HandleMediaApiRequest`
-(`src/serving/api/media_api.cpp`) runs before the H3 video routes, so a media
-server answers `/v1/videos/upscale` and `/v1/videos/interpolate` while
+with exit status 2 when none does. The Rust routes
+(`src/serving/api/router/src/media.rs`) come before the H3 video routes, so a
+media server answers `/v1/videos/upscale` and `/v1/videos/interpolate` while
 `/v1/videos` and `/v1/videos/{id}` stay with `gufo serve video`.
 
 | Capability | Route | Kind | Result |
@@ -2166,9 +2193,10 @@ capabilities ask for. A `duration`, given or taken from the video, is at most th
 `/v1/reranking`, `/rerank` and `/reranking` (the routes llama-server serves
 and llama-swap forwards) and Cohere's `/v2/rerank` (which vLLM also serves, and
 where Cohere's SDK v2, LangChain's and LlamaIndex's `CohereRerank` and
-LiteLLM's `cohere/` provider post) share one handler, `HandleRerankApiRequest`,
-which the server calls before the route table so that a rerank-only server
-needs no text backend and the llama-server stubs do not shadow it. Without a
+LiteLLM's `cohere/` provider post) share one handler in
+`src/serving/api/router/src/rerank.rs`. The router registers it only when the
+server has a rerank service, so a rerank-only server needs no text backend and
+the llama-server stubs do not shadow it. Without a
 rerank service, a text server keeps the stubs and answers 501, and other
 servers answer 404. The in-tree model is
 [Qwen3-Reranker 0.6B](models/qwen3-reranker-0.6b/README.md)
@@ -2228,9 +2256,9 @@ and service without a socket, and `TestRerankService` in
 
 `/metrics` renders a registry that lives in Rust (`src/serving/metrics`, wrapped
 for C++ by `src/serving/metrics/cpp/metrics.hpp`) in the Prometheus text format. A process
-serves one model class, and `HttpServer` answers `GET /metrics` and
+serves one model class, and the server answers `GET /metrics` and
 `GET /v1/metrics` from that class's registry. `MetricsEndpoint` in
-`src/serving/api/api_routes.cpp` picks the registry once, from the text backend, then the
+`src/serving/api/model_facts_host.cpp` picks the registry once, from the text backend, then the
 embedding service, then the ASR service, then the rerank service. A server
 with none of them, such as the TTS, image, video and decision servers, answers
 404.
@@ -2255,12 +2283,12 @@ in its `+Inf` bucket and in `_count` but leaves it out of `_sum`.
 `tests/fixtures/metrics/text_server.golden` pins the text server's body byte
 for byte.
 
-The embedding service owns its own registry, built in
-`EmbeddingMetrics` (`src/serving/embed/embedding_metrics.hpp`) when the service is
-constructed, and records at `EmbeddingService::EmbedInputs`, so HTTP requests
-and extension callers count alike. The counters cover calls that reach the
-service. The readiness and device-lost gates (503) in `HttpServer` and the
-handler's 400 rejections of a malformed request body run before the service,
+The embedding service owns its own registry, built in the `gufo-embed` crate
+(`src/serving/embed/src/metrics.rs`) when the service is
+constructed, and records in `Service::run`, which every request goes through.
+The counters cover calls that reach the
+service. The readiness and device-lost gates (503) and the
+route's 400 rejections of a malformed request body run before the service,
 so those answers count nowhere. A call counts once, as `ok`, `invalid`, `error`,
 `cancelled` or `device_lost`. `invalid` covers the 400-class statuses
 `kInputTooLong`, `kInvalidInput`, `kInvalidAudioInput` and
@@ -2288,8 +2316,8 @@ Batching happens inside the extension's runner, so the service has no device
 batch to time and exports no per-batch histogram; the runner reports the
 request's queue wait instead.
 
-The ASR service owns its registry the same way, built in `AsrMetrics`
-(`src/serving/audio/asr_metrics.hpp`) when the service is constructed. It records
+The ASR service owns its registry the same way, built in `Metrics`
+(`src/serving/audio/src/metrics.rs`) when the service is constructed. It records
 in `AsrService::Transcribe` and where the service creates realtime sessions, so
 the HTTP and WebSocket paths and extension callers count alike. A `Transcribe`
 call counts once. It ends `ok`, `cancelled` when it fails and the caller's
@@ -2297,7 +2325,7 @@ cancellation check is true afterwards, `invalid` when it fails with
 `result.invalid_audio` or `result.invalid_request` set without cancellation,
 or `error` otherwise,
 including a service that is not ready. The counters cover calls that reach the
-service. The readiness gate (503) in `HttpServer` and the handlers' 400
+service. The readiness gate (503) and the routes' 400
 rejections of a malformed request run before the service, so those answers
 count nowhere.
 
@@ -2317,8 +2345,8 @@ gauge for the session's lifetime, so every path that destroys the session
 releases it. The ASR path does not detect a lost device, so an ASR server
 exports no `gufo_device_lost_total`.
 
-The rerank service owns its registry the same way, built in `RerankMetrics`
-(`src/serving/embed/rerank_metrics.hpp`) when the service is constructed, and
+The rerank service owns its registry the same way, built in the same module when
+the service is constructed, and
 records at `RerankService::Rerank`, so HTTP requests and extension callers
 count alike. The counters cover calls that reach the service; the readiness and
 device-lost gates (503) and the handler's 400 rejections run before it, so
@@ -2597,6 +2625,9 @@ Each request to `/v1/chat/completions`, `/v1/completions`, `/v1/responses`,
   lines), `max_tokens` after clamping to the context, the effective `sampling`,
   `prompt_tokens`, `cache` (`memory`, `disk` or `miss`), `cached_tokens`, the
   miss detail the completion log also reports, `generated_tokens`, `finish`,
+  `stop_token` (the ID of the token that ended the response, from runners that
+  name it, such as Loom's; absent when the length, a stop string, a cancel or
+  an error ended it),
   `error` when generation failed, the `prompt` decoded from its tokens with
   special tokens spelled out, and the raw `output` before reasoning and
   tool-call parsing. The parser's inputs follow: the model's `tool_dialect`,
@@ -2672,6 +2703,8 @@ lazily in the worker. Control characters are escaped in log lines.
 - `http_server_test`: transport framing, compatibility validation,
   sampling forwarding, request logs at the default and debug tiers, and streaming
   failures without loading a model.
+- `http_replies_test`: the whole reply of every HTTP route, for each method and
+  kind of server, with its log lines and trace, against a recording.
 - `serve_cli_test`: executable help, argument wiring and rejected configurations,
   including that `--log-level` and `-v` change the emitted log rather than only
   parsing.
@@ -2680,14 +2713,16 @@ lazily in the worker. Control characters are escaped in log lines.
   V4.1's tool dialect and chat template, built with that extension.
 - `chat_request_test`: the Rust request decoder for Chat Completions, Responses
   and Messages through its C++ caller: expected requests, rejections and calls.
+- `sampling_request_golden_test`: sampling options, logprobs and stop sequences of
+  every text endpoint over HTTP, against a golden file.
 - `embedding_request_test`: the Rust embeddings request decoder through its C++
   caller, against a frozen copy of the C++ handler it replaced.
 - `speech_request_test`: the Rust speech request decoder through its C++
   caller, against a frozen copy of the C++ handler it replaced.
 - `image_request_test`: the Rust image request decoder through its OpenAI and
   sdapi callers, against frozen copies of the C++ handlers it replaced.
-- `video_request_test`: the Rust video request decoder through its C++
-  caller, against a frozen copy of the C++ handler it replaced.
+- `http_video_replies_test`: the video routes over HTTP, against replies
+  recorded from the C++ handler they replaced.
 - Per-model serving tests: greedy/sampled decoding, batching, cache reuse and
   cancellation. Use the affected model's benchmark README for commands and limits.
 
@@ -2721,6 +2756,8 @@ The host registers the factors and validates the defaults, then calls `FinalizeR
 
 Each selection caches prompts apart from stock and from other selections, under its own cache compatibility identity and digest, so another selection never matches, aligns to or restores its live frontiers, checkpoints and disk records, while RAM, disk and sessions stay shared as between conversations. Recovery indexes each selection's disk checkpoints at startup, as it does stock's. A selection whose records are gone and that no session or request holds is forgotten when another one registers.
 
-Requests with different selections never share a decode pass. While an adapted request decodes, a stock request on the same server waits for that pass each round, so its wall decode rate roughly halves. The per-request `timings.predicted_per_second` counts only the request's own pass, so it does not show the wait. Sharing a pass across selections is tracked in #1922.
+The [Qwen4 mixed LoRA configuration](../lora.md#speed-and-cache) on gfx1151 can share a target pass across ready text-only requests at different scales, including stock at scale zero (#2109). This requires one registration and the provider's `mixed_decode` opt-in. The scheduler counts compatible peers during preparation and takes ready rows together during ordinary and yielded rounds. It waits for a prefilling peer only when the selections match exactly. Prefill, shared-prefix waits and cache restores keep exact identities.
+
+The target packs each verification chain in order and applies updates only to contiguous rows of the same installed plan. MTP uses separate timing feedback for mixed passes. A loaded vision sidecar allows mixed text batches. Requests with images, including after a cache hit, never share a batch with another selection; they share one with text only while every decoding request runs the same selection. The executor checks each session's image layout before accepting a mixed batch. Other configurations, including Q8 targets, DFlash2, YaRN, custom stages, multiple adapters and steering, still require equal selections; #2458 tracks sharing passes between stock and steered requests. Per-request `timings.predicted_per_second` counts the shared pass for each participant and excludes waits between passes. Measure concurrent throughput over common wall time.
 
 For a reproducible CPU fixture, build `text_lora_test` with the `cpu-test` preset and run `text_lora_test adapter.gguf`. It emits dense, expert-stack and embedding pairs for the test architecture `fixture` using seed 1323.
