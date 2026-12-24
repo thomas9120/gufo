@@ -31,11 +31,11 @@ struct MqaWeights {
   Tensor idx_k, idx_q_b;            // Q8_0
   Tensor idx_k_norm, idx_k_norm_b;  // F32 [128]
   Tensor idx_q_norm, idx_q_norm_b;  // F32 [3072]
-  Tensor idx_proj;                  // F32 [3072, 4]
+  Tensor idx_proj;                  // F32 or BF16 [3072, 4]
 };
 
 struct MoeWeights {
-  Tensor router;                  // F32 [3072, 512]
+  Tensor router;                  // F32 or BF16 [3072, 512]
   Tensor router_bias;             // F32 [512]
   Tensor latent_down, latent_up;  // Q8_0
   Tensor routed_norm;             // F32 [768]
@@ -49,7 +49,8 @@ struct DenseWeights {
 };
 
 struct HcWeights {
-  Tensor read, write, mix;  // F32 [3], [3], [3, 3]
+  Tensor read, write;  // F32 [3], [3]
+  Tensor mix;          // F32 or BF16 [3, 3]
 };
 
 struct BlockWeights {

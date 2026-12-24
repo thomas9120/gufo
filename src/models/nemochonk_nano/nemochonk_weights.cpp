@@ -18,9 +18,9 @@ public:
 
   [[nodiscard]] bool ok() const { return ok_; }
 
-  /// Binds `name` with type `type` and logical dims `dims` (GGUF order,
+  /// Binds `name` with one of `types` and logical dims `dims` (GGUF order,
   /// innermost first; trailing 1s in the file are ignored).
-  Tensor Get(const std::string& name, GgmlType type,
+  Tensor Get(const std::string& name, std::initializer_list<GgmlType> types,
              std::initializer_list<std::uint64_t> dims, bool optional = false) {
     if (!ok_)
       return nullptr;
@@ -30,9 +30,25 @@ public:
         Fail("missing tensor " + name);
       return nullptr;
     }
-    if (t->type != type)
+    if (std::find(types.begin(), types.end(), t->type) == types.end()) {
+      std::string expected;
+      std::size_t idx = 0;
+      const std::size_t count = types.size();
+      for (const GgmlType type : types) {
+        if (idx > 0) {
+          if (count == 2)
+            expected += " or ";
+          else if (idx + 1 == count)
+            expected += ", or ";
+          else
+            expected += ", ";
+        }
+        expected += std::string(core::ToString(type));
+        ++idx;
+      }
       return Fail(name + " is " + std::string(core::ToString(t->type)) +
-                  ", expected " + std::string(core::ToString(type)));
+                  ", expected " + expected);
+    }
     std::vector<std::uint64_t> d(t->dimensions);
     while (d.size() > dims.size() && d.back() == 1)
       d.pop_back();
@@ -41,6 +57,11 @@ public:
     if (!t->sized || t->data == nullptr)
       return Fail(name + " has no data");
     return t;
+  }
+
+  Tensor Get(const std::string& name, GgmlType type,
+             std::initializer_list<std::uint64_t> dims, bool optional = false) {
+    return Get(name, {type}, dims, optional);
   }
 
 private:
@@ -58,6 +79,7 @@ private:
 
 constexpr auto kQ8 = GgmlType::kQ8_0;
 constexpr auto kF32 = GgmlType::kF32;
+constexpr auto kBf16 = GgmlType::kBF16;
 constexpr auto kMx = GgmlType::kMXFP4;
 using C = Config;
 
@@ -69,8 +91,8 @@ void BindHc(Binder& b, std::uint32_t il, std::string_view stem, HcWeights* hc) {
   const std::string s(stem);
   hc->read = b.Get(N(il, "hc_" + s + "_read.weight"), kF32, {C::kStreams});
   hc->write = b.Get(N(il, "hc_" + s + "_write.weight"), kF32, {C::kStreams});
-  hc->mix =
-      b.Get(N(il, "hc_" + s + "_mix.weight"), kF32, {C::kStreams, C::kStreams});
+  hc->mix = b.Get(N(il, "hc_" + s + "_mix.weight"), {kF32, kBf16},
+                  {C::kStreams, C::kStreams});
 }
 
 void BindMqa(Binder& b, std::uint32_t il, MqaWeights* m) {
@@ -85,8 +107,8 @@ void BindMqa(Binder& b, std::uint32_t il, MqaWeights* m) {
   m->idx_k_norm_b = b.Get(N(il, "indexer.k_norm.bias"), kF32, {C::kIdxDim});
   m->idx_q_norm = b.Get(N(il, "indexer.q_norm.weight"), kF32, {C::kEmbd});
   m->idx_q_norm_b = b.Get(N(il, "indexer.q_norm.bias"), kF32, {C::kEmbd});
-  m->idx_proj =
-      b.Get(N(il, "indexer.proj.weight"), kF32, {C::kEmbd, C::kIdxHeads});
+  m->idx_proj = b.Get(N(il, "indexer.proj.weight"), {kF32, kBf16},
+                      {C::kEmbd, C::kIdxHeads});
 }
 
 void BindGdp(Binder& b, std::uint32_t il, GdpWeights* g) {
@@ -105,8 +127,8 @@ void BindGdp(Binder& b, std::uint32_t il, GdpWeights* g) {
 }
 
 void BindMoe(Binder& b, std::uint32_t il, bool /*mtp*/, MoeWeights* m) {
-  m->router =
-      b.Get(N(il, "ffn_gate_inp.weight"), kF32, {C::kEmbd, C::kExperts});
+  m->router = b.Get(N(il, "ffn_gate_inp.weight"), {kF32, kBf16},
+                    {C::kEmbd, C::kExperts});
   m->router_bias = b.Get(N(il, "exp_probs_b.bias"), kF32, {C::kExperts});
   m->latent_down =
       b.Get(N(il, "ffn_latent_down.weight"), kQ8, {C::kEmbd, C::kLatent});

@@ -245,9 +245,60 @@ void Prefill(const Experts& up, const Experts& down, int rows) {
     (void)hipFree(p);
 }
 
+void TestBf16ToF32() {
+  const auto check_count = [](std::size_t n, std::uint64_t seed) {
+    std::vector<std::uint16_t> in(n);
+    const std::uint16_t edge[] = {
+        0x0000u,  // +0.0
+        0x8000u,  // -0.0
+        0x3F80u,  // +1.0
+        0xBF80u,  // -1.0
+        0x0001u,  // +min subnormal
+        0x807Fu,  // -max subnormal
+        0x7F80u,  // +inf
+        0x7FC0u,  // quiet NaN
+        0x7F81u,  // signaling NaN
+        0xFF81u,  // -signaling NaN
+        0xFFC1u,  // -quiet NaN
+        0x7F7Fu,  // +max finite
+        0xFF7Fu,  // -max finite
+        0x0080u,  // +min normal
+        0xFF80u,  // -inf
+    };
+    Rng r(seed);
+    for (std::size_t i = 0; i < n; ++i)
+      in[i] =
+          i < std::size(edge) ? edge[i] : static_cast<std::uint16_t>(r.Next());
+    auto* din = Upload(in);
+    auto* dout = DevAlloc<float>(n);
+    hipk::Bf16ToF32(nullptr, din, dout, n);
+    HIPC(hipDeviceSynchronize());
+    const auto out = Down(dout, n);
+    std::size_t diff = 0;
+    for (std::size_t i = 0; i < n; ++i) {
+      const std::uint32_t b = in[i];
+      const std::uint32_t exp =
+          ((b & 0x7FFFu) > 0x7F80u) ? ((b << 16) | 0x00400000u) : (b << 16);
+      std::uint32_t got = 0;
+      std::memcpy(&got, &out[i], sizeof(got));
+      if (got != exp)
+        ++diff;
+    }
+    std::printf("%-10s n %6zu: %zu of %zu values differ\n", "Bf16ToF32", n,
+                diff, n);
+    if (diff != 0)
+      ++failures;
+    (void)hipFree(din);
+    (void)hipFree(dout);
+  };
+  check_count(9, 701);
+  check_count(12288, 702);
+}
+
 }  // namespace
 
 int main() {
+  TestBf16ToF32();
   const Experts up = Make(kFf, kLatent, false, 121, 21);
   const Experts down = Make(kLatent, kFf, true, 119, 22);
   for (int rows : {1, 2, 3, 4, 7, 16})

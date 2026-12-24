@@ -3732,6 +3732,18 @@ __global__ void ToBf16Kernel(const float* __restrict__ x,
     atomicOr(inexact, 1);
 }
 
+__global__ void Bf16ToF32Kernel(const std::uint16_t* __restrict__ x,
+                                float* __restrict__ y, std::size_t n) {
+  const std::size_t i =
+      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= n)
+    return;
+  const std::uint32_t b = x[i];
+  const std::uint32_t u =
+      ((b & 0x7FFFu) > 0x7F80u) ? ((b << 16) | 0x00400000u) : (b << 16);
+  y[i] = __uint_as_float(u);
+}
+
 unsigned Blocks(std::size_t n, unsigned per) {
   return static_cast<unsigned>((n + per - 1) / per);
 }
@@ -4536,6 +4548,11 @@ void ToBf16(hipStream_t s, const float* x, std::uint16_t* y, std::size_t n,
             int* inexact) {
   if (n > 0)
     ToBf16Kernel<<<Blocks(n, 256), 256, 0, s>>>(x, y, n, inexact);
+}
+
+void Bf16ToF32(hipStream_t s, const std::uint16_t* x, float* y, std::size_t n) {
+  if (n > 0)
+    Bf16ToF32Kernel<<<Blocks(n, 256), 256, 0, s>>>(x, y, n);
 }
 
 }  // namespace gufo::models::nemochonk::hipk

@@ -4,7 +4,11 @@
 #include "src/models/nemochonk_nano/nemochonk_probe.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <gufo/ext/gguf_reader.hpp>
 #include <limits>
 #include <string>
@@ -176,6 +180,172 @@ void TestMtpConfig() {
   CHECK(!CheckMtpConfig(*trunk, c, &err));
 }
 
+struct TempFile {
+  std::filesystem::path path;
+  ~TempFile() {
+    if (!path.empty()) {
+      std::error_code ec;
+      std::filesystem::remove(path, ec);
+    }
+  }
+};
+
+std::uint64_t TensorBytes(gufo::core::GgmlType type,
+                          const std::vector<std::uint64_t>& dims) {
+  std::uint64_t elems = 1;
+  for (const auto d : dims)
+    elems *= d;
+  switch (type) {
+    case gufo::core::GgmlType::kF32:
+      return elems * 4;
+    case gufo::core::GgmlType::kF16:
+    case gufo::core::GgmlType::kBF16:
+      return elems * 2;
+    case gufo::core::GgmlType::kQ8_0:
+      return elems / 32 * 34;
+    case gufo::core::GgmlType::kMXFP4:
+      return elems / 32 * 17;
+    default:
+      return 0;
+  }
+}
+
+void TestTensorTypes() {
+  using C = Config;
+  using T = gufo::core::GgmlType;
+
+  auto meta = ValidMeta();
+  Set(&meta, "nemochonk.block_count", 2U);
+  Set(&meta, "nemochonk.attention.head_count_kv", U32Array{{0U, 1U}});
+  Set(&meta, "nemochonk.feed_forward_length", U32Array{{C::kDenseFf, 0U}});
+  Set(&meta, "nemochonk.expert_feed_forward_length",
+      U32Array{{0U, C::kExpertFf}});
+
+  const auto make_tensors = [](T mix_type, T idx_proj_type, T router_type) {
+    std::vector<TensorSpec> ts;
+    const auto add = [&](std::string name, T type,
+                         std::vector<std::uint64_t> dims) {
+      const std::uint64_t bytes = TensorBytes(type, dims);
+      ts.push_back({std::move(name), std::move(dims),
+                    static_cast<std::uint32_t>(type), bytes});
+    };
+    const auto blk = [](int il, const char* leaf) {
+      return "blk." + std::to_string(il) + "." + leaf;
+    };
+
+    add("token_embd.weight", T::kQ8_0, {C::kEmbd, C::kVocab});
+    add("output.weight", T::kQ8_0, {C::kEmbd, C::kVocab});
+    add("output_norm.weight", T::kF32, {C::kEmbd});
+    add("hc_head_read.weight", T::kF32, {C::kStreams});
+
+    // Block 0: GDP + Dense.
+    add(blk(0, "attn_norm.weight"), T::kF32, {C::kEmbd});
+    add(blk(0, "hc_attn_read.weight"), T::kF32, {C::kStreams});
+    add(blk(0, "hc_attn_write.weight"), T::kF32, {C::kStreams});
+    add(blk(0, "hc_attn_mix.weight"), mix_type, {C::kStreams, C::kStreams});
+    add(blk(0, "attn_q.weight"), T::kQ8_0, {C::kEmbd, C::kGdpQ});
+    add(blk(0, "attn_k.weight"), T::kQ8_0, {C::kEmbd, C::kGdpK});
+    add(blk(0, "attn_v.weight"), T::kQ8_0, {C::kEmbd, C::kGdpV});
+    add(blk(0, "attn_gate.weight"), T::kQ8_0, {C::kEmbd, C::kGdpInner});
+    add(blk(0, "attn_output.weight"), T::kQ8_0, {C::kGdpInner, C::kEmbd});
+    add(blk(0, "ssm_alpha.weight"), T::kQ8_0, {C::kEmbd, C::kGdpHeads});
+    add(blk(0, "ssm_beta.weight"), T::kQ8_0, {C::kEmbd, C::kGdpBeta});
+    add(blk(0, "ssm_conv1d.weight"), T::kF32, {C::kGdpConv, C::kGdpChannels});
+    add(blk(0, "ssm_a.weight"), T::kF32, {C::kGdpHeads});
+    add(blk(0, "ssm_dt.bias"), T::kF32, {C::kGdpHeads});
+    add(blk(0, "ssm_norm.weight"), T::kF32, {C::kGdpInner});
+    add(blk(0, "ffn_norm.weight"), T::kF32, {C::kEmbd});
+    add(blk(0, "hc_ffn_read.weight"), T::kF32, {C::kStreams});
+    add(blk(0, "hc_ffn_write.weight"), T::kF32, {C::kStreams});
+    add(blk(0, "hc_ffn_mix.weight"), mix_type, {C::kStreams, C::kStreams});
+    add(blk(0, "ffn_up.weight"), T::kQ8_0, {C::kEmbd, C::kDenseFf});
+    add(blk(0, "ffn_down.weight"), T::kQ8_0, {C::kDenseFf, C::kEmbd});
+
+    // Block 1: MQA + MoE.
+    add(blk(1, "attn_norm.weight"), T::kF32, {C::kEmbd});
+    add(blk(1, "hc_attn_read.weight"), T::kF32, {C::kStreams});
+    add(blk(1, "hc_attn_write.weight"), T::kF32, {C::kStreams});
+    add(blk(1, "hc_attn_mix.weight"), mix_type, {C::kStreams, C::kStreams});
+    add(blk(1, "attn_q.weight"), T::kQ8_0, {C::kEmbd, C::kQ});
+    add(blk(1, "attn_k.weight"), T::kQ8_0, {C::kEmbd, C::kHeadDim});
+    add(blk(1, "attn_v.weight"), T::kQ8_0, {C::kEmbd, C::kHeadDim});
+    add(blk(1, "attn_output.weight"), T::kQ8_0, {C::kQ, C::kEmbd});
+    add(blk(1, "indexer.attn_k.weight"), T::kQ8_0, {C::kEmbd, C::kIdxDim});
+    add(blk(1, "indexer.attn_q_b.weight"), T::kQ8_0,
+        {C::kEmbd, C::kIdxDim * C::kIdxHeads});
+    add(blk(1, "indexer.k_norm.weight"), T::kF32, {C::kIdxDim});
+    add(blk(1, "indexer.k_norm.bias"), T::kF32, {C::kIdxDim});
+    add(blk(1, "indexer.q_norm.weight"), T::kF32, {C::kEmbd});
+    add(blk(1, "indexer.q_norm.bias"), T::kF32, {C::kEmbd});
+    add(blk(1, "indexer.proj.weight"), idx_proj_type, {C::kEmbd, C::kIdxHeads});
+    add(blk(1, "ffn_norm.weight"), T::kF32, {C::kEmbd});
+    add(blk(1, "hc_ffn_read.weight"), T::kF32, {C::kStreams});
+    add(blk(1, "hc_ffn_write.weight"), T::kF32, {C::kStreams});
+    add(blk(1, "hc_ffn_mix.weight"), mix_type, {C::kStreams, C::kStreams});
+    add(blk(1, "hc_moe_read.weight"), T::kF32, {C::kStreams});
+    add(blk(1, "ffn_gate_inp.weight"), router_type, {C::kEmbd, C::kExperts});
+    add(blk(1, "exp_probs_b.bias"), T::kF32, {C::kExperts});
+    add(blk(1, "ffn_latent_down.weight"), T::kQ8_0, {C::kEmbd, C::kLatent});
+    add(blk(1, "ffn_latent_up.weight"), T::kQ8_0, {C::kLatent, C::kEmbd});
+    add(blk(1, "ffn_routed_norm.weight"), T::kF32, {C::kLatent});
+    add(blk(1, "ffn_pre_exp_norm.weight"), T::kF32, {C::kEmbd});
+    add(blk(1, "ffn_up_exps.weight"), T::kMXFP4,
+        {C::kLatent, C::kExpertFf, C::kExperts});
+    add(blk(1, "ffn_down_exps.weight"), T::kMXFP4,
+        {C::kExpertFf, C::kLatent, C::kExperts});
+    add(blk(1, "ffn_up_shexp.weight"), T::kQ8_0, {C::kEmbd, C::kExpertFf});
+    add(blk(1, "ffn_down_shexp.weight"), T::kQ8_0, {C::kExpertFf, C::kEmbd});
+    return ts;
+  };
+
+  std::atomic<int> seq{0};
+  const auto probe_case = [&](T mix_type, T idx_proj_type, T router_type,
+                              bool expect_ok, const char* needle = nullptr) {
+    const auto tensors = make_tensors(mix_type, idx_proj_type, router_type);
+    std::uint64_t payload = 0;
+    const auto header =
+        BuildGgufHeader(meta, tensors, &payload, /*share_offsets=*/true);
+    TempFile tmp{std::filesystem::temp_directory_path() /
+                 ("nemochonk_probe_test_" +
+                  std::to_string(reinterpret_cast<std::uintptr_t>(&seq)) + "_" +
+                  std::to_string(seq.fetch_add(1)) + ".gguf")};
+    {
+      std::ofstream out(tmp.path, std::ios::binary | std::ios::trunc);
+      CHECK(out.is_open());
+      out.write(header.data(), static_cast<std::streamsize>(header.size()));
+      CHECK(out.good());
+    }
+    std::filesystem::resize_file(tmp.path, header.size() + payload);
+    {
+      std::string err;
+      const auto r = gufo::core::GgufReader::OpenFile(tmp.path, &err);
+      if (!r) {
+        std::fprintf(stderr, "OpenFile(%s): %s\n", tmp.path.string().c_str(),
+                     err.c_str());
+        ++g_failures;
+        return;
+      }
+      std::string why;
+      const bool ok = ProbeNemoChonkGguf(*r, &why);
+      if (ok != expect_ok) {
+        std::fprintf(stderr, "probe mismatch (expect %d, got %d): %s\n",
+                     expect_ok ? 1 : 0, ok ? 1 : 0, why.c_str());
+        ++g_failures;
+      }
+      if (needle != nullptr && why.find(needle) == std::string::npos) {
+        std::fprintf(stderr, "expected '%s' in '%s'\n", needle, why.c_str());
+        ++g_failures;
+      }
+    }
+  };
+
+  probe_case(T::kF32, T::kF32, T::kF32, true);
+  probe_case(T::kBF16, T::kBF16, T::kBF16, true);
+  probe_case(T::kF16, T::kF32, T::kF32, false, "expected F32 or BF16");
+  probe_case(T::kF32, T::kF16, T::kF32, false, "expected F32 or BF16");
+  probe_case(T::kF32, T::kF32, T::kF16, false, "expected F32 or BF16");
+}
+
 }  // namespace
 
 // Serving sizes a step in two calls: a capture is accepted when it lies inside
@@ -218,11 +388,38 @@ void TestPassPlan() {
   CHECK(PlanPassRows(30000, kNoLimit, 0, kLast, 32768) == 30000);
 }
 
-int main() {
+int main(int argc, char** argv) {
+  std::string model_path;
+  for (int i = 1; i < argc; ++i) {
+    if (std::strcmp(argv[i], "--model") == 0 && i + 1 < argc) {
+      model_path = argv[++i];
+    } else {
+      std::fprintf(stderr, "usage: %s [--model <path>]\n", argv[0]);
+      return 2;
+    }
+  }
+  if (!model_path.empty()) {
+    std::string err;
+    const auto r = gufo::core::GgufReader::OpenFile(model_path, &err);
+    if (!r) {
+      std::fprintf(stderr, "open %s failed: %s\n", model_path.c_str(),
+                   err.c_str());
+      return 1;
+    }
+    std::string why;
+    if (!ProbeNemoChonkGguf(*r, &why)) {
+      std::fprintf(stderr, "probe %s refused: %s\n", model_path.c_str(),
+                   why.c_str());
+      return 1;
+    }
+    std::printf("nemochonk_nano probe (%s): ok\n", model_path.c_str());
+    return 0;
+  }
   TestPassPlan();
   TestValidConfig();
   TestRefusals();
   TestMtpConfig();
+  TestTensorTypes();
   if (g_failures != 0) {
     std::fprintf(stderr, "%d failure(s)\n", g_failures);
     return 1;
