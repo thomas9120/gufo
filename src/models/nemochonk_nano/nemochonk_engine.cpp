@@ -1,9 +1,11 @@
 #include "src/models/nemochonk_nano/nemochonk_engine.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <functional>
@@ -20,6 +22,7 @@
 #include <gufo/ext/platform/prefault.hpp>
 #include <numeric>
 #include <stdexcept>
+#include <system_error>
 #include <thread>
 #include <utility>
 
@@ -38,6 +41,19 @@ namespace {
 /// HIP failures are DeviceErrors: the host tells a lost device from a
 /// failed request.
 void Check(hipError_t e, const char* what);
+
+/// Prefetch kernels wait on counters written by the main stream. With fewer
+/// than three hardware queues the driver can share a queue between the side
+/// and main streams, which turns that wait into a long head-of-line stall.
+bool PrefetchAllowed() {
+  const char* value = std::getenv("GPU_MAX_HW_QUEUES");
+  if (value == nullptr || *value == '\0')
+    return true;
+  const char* end = value + std::strlen(value);
+  int queues = 0;
+  const auto [parsed, error] = std::from_chars(value, end, queues);
+  return error == std::errc{} && parsed == end && queues >= 3;
+}
 
 /// Waits for an event of a prompt pass asleep: HIP's own waits spin a core
 /// for the whole pass.
@@ -1187,6 +1203,7 @@ std::unique_ptr<Engine> Engine::Load(
     e->down_done_ = Alloc<unsigned>(1, "down block count");
     e->owned_.push_back(e->down_done_);
     Check(hipMemset(e->down_done_, 0, sizeof(unsigned)), "down block count");
+    e->prefetch_ = PrefetchAllowed();
     return e;
   } catch (const std::exception& ex) {
     if (error != nullptr)
@@ -1732,6 +1749,8 @@ const hipk::Q8Matrix* Engine::NextInput(const DeviceBlock& b) const {
 
 void Engine::PrefetchInput(const DeviceBlock& b, int rows) {
   // Wider passes have no idle DRAM there: their experts end last.
+  if (!prefetch_)
+    return;
   const hipk::Q8Matrix* const w = NextInput(b);
   if (side_ == nullptr || w == nullptr || rows > hipk::kColGemvTokens)
     return;
@@ -1741,6 +1760,8 @@ void Engine::PrefetchInput(const DeviceBlock& b, int rows) {
 }
 
 void Engine::PrefetchAfterGdp(const DeviceBlock& b) {
+  if (!prefetch_)
+    return;
   hipk::PrefetchRanges p;
   if (b.kind.ffn == Ffn::kDense) {
     AddHead(p, b.dense_up, kPrefetchTailBytes);
@@ -1770,7 +1791,7 @@ bool Engine::QueueExperts(const DeviceBlock& b, Scratch& sc, int rows,
                hipk::Epilogue::kStore);
   if (!routes_only) {
     RunExperts(b, sc, rows, add_later);
-  } else if (b.kind.mixer == Mixer::kMqa) {
+  } else if (prefetch_ && b.kind.mixer == Mixer::kMqa) {
     // The experts wait for the indexer's small launches, which leave the
     // DRAM idle.
     hipk::PrefetchRanges p;
@@ -1965,7 +1986,8 @@ void Engine::Block(Session& s, Scratch& sc, int il, int rows,
   // follows it, so the experts wait for that. (Beside the attention's small
   // launches they would also take every wave slot first.)
   const bool add_later = il + 1 < static_cast<int>(blocks_.size());
-  const bool hold = !sc.prefill && rows == 1 && sc.lanes == nullptr;
+  const bool hold =
+      prefetch_ && !sc.prefill && rows == 1 && sc.lanes == nullptr;
   if (moe && !f16_reads)
     sc.routed = QueueExperts(b, sc, rows, sc.xs, add_later, nullptr, hold);
   sc.experts_held = hold && moe && sc.routed;
