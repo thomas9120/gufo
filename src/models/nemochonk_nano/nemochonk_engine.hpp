@@ -669,7 +669,9 @@ private:
   unsigned gdp_launches_{0};      // that count into it
   unsigned* down_done_{nullptr};  // hipk::ColGemvQ8's blocks done, and queued
   unsigned down_queued_{0};
-  bool prefetch_{true};  // false when the queue cap shares the side stream
+  // True when stream_ and side_ execute concurrently (distinct hardware
+  // queues); false disables cross-stream spin-waits (prefetch, expert hold).
+  bool side_concurrent_{false};
   std::unique_ptr<Scratch> prefill_scratch_;  // kNarrowPassRows, resident
   std::unique_ptr<mem::ScratchArena> prefill_arena_;  // wide_scratch_'s rows
   std::unique_ptr<Scratch> wide_scratch_;             // kPassRows

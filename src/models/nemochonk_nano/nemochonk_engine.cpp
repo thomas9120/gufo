@@ -1,11 +1,9 @@
 #include "src/models/nemochonk_nano/nemochonk_engine.hpp"
 
 #include <algorithm>
-#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <functional>
@@ -22,7 +20,6 @@
 #include <gufo/ext/platform/prefault.hpp>
 #include <numeric>
 #include <stdexcept>
-#include <system_error>
 #include <thread>
 #include <utility>
 
@@ -41,19 +38,6 @@ namespace {
 /// HIP failures are DeviceErrors: the host tells a lost device from a
 /// failed request.
 void Check(hipError_t e, const char* what);
-
-/// Prefetch kernels wait on counters written by the main stream. With fewer
-/// than three hardware queues the driver can share a queue between the side
-/// and main streams, which turns that wait into a long head-of-line stall.
-bool PrefetchAllowed() {
-  const char* value = std::getenv("GPU_MAX_HW_QUEUES");
-  if (value == nullptr || *value == '\0')
-    return true;
-  const char* end = value + std::strlen(value);
-  int queues = 0;
-  const auto [parsed, error] = std::from_chars(value, end, queues);
-  return error == std::errc{} && parsed == end && queues >= 3;
-}
 
 /// Waits for an event of a prompt pass asleep: HIP's own waits spin a core
 /// for the whole pass.
@@ -913,6 +897,15 @@ std::unique_ptr<Engine> Engine::Load(
       throw std::runtime_error("nemochonk: wave32 device required");
     Check(hipStreamCreateWithFlags(&e->stream_, hipStreamNonBlocking),
           "stream");
+    // Create the side stream immediately beside the main stream and claim both
+    // hardware queues together before any upload lanes, default-stream calls,
+    // or auxiliary streams, so they stay on distinct queues whenever
+    // GPU_MAX_HW_QUEUES >= 2. Verify concurrency so cross-stream spin-waits
+    // (prefetch, one-row expert hold) are disabled if a cap or driver aliases
+    // them onto one hardware queue.
+    Check(hipStreamCreateWithFlags(&e->side_, hipStreamNonBlocking),
+          "side stream");
+    e->side_concurrent_ = hipk::StreamsConcurrent(e->stream_, e->side_);
 
     // Plan.
     const auto plan = [&](WeightLoader& P, bool stream) {
@@ -1032,20 +1025,22 @@ std::unique_ptr<Engine> Engine::Load(
       {
         std::vector<float> energy(C::kEmbd);
         hipk::ColumnEnergy(e->stream_, e->output_, e->mtp_hidden_);
-        Check(hipStreamSynchronize(e->stream_), "sign head");
-        Check(hipMemcpy(energy.data(), e->mtp_hidden_,
-                        energy.size() * sizeof(float), hipMemcpyDeviceToHost),
+        Check(hipMemcpyAsync(energy.data(), e->mtp_hidden_,
+                             energy.size() * sizeof(float),
+                             hipMemcpyDeviceToHost, e->stream_),
               "sign head");
+        Check(hipStreamSynchronize(e->stream_), "sign head");
         std::vector<std::int32_t> dims(C::kEmbd);
         std::iota(dims.begin(), dims.end(), 0);
         std::stable_sort(dims.begin(), dims.end(),
                          [&](int a, int b) { return energy[a] > energy[b]; });
         dims.resize(hipk::kSignDims);
         std::sort(dims.begin(), dims.end());
-        Check(hipMemcpy(e->sign_dims_, dims.data(),
-                        dims.size() * sizeof(std::int32_t),
-                        hipMemcpyHostToDevice),
+        Check(hipMemcpyAsync(e->sign_dims_, dims.data(),
+                             dims.size() * sizeof(std::int32_t),
+                             hipMemcpyHostToDevice, e->stream_),
               "sign head");
+        Check(hipStreamSynchronize(e->stream_), "sign head");
       }
       hipk::BuildSignMatrix(e->stream_, e->output_, e->sign_dims_,
                             e->sign_bits_, e->sign_scale_);
@@ -1182,8 +1177,6 @@ std::unique_ptr<Engine> Engine::Load(
     for (auto& ev : e->cancel_ev_)
       Check(hipEventCreateWithFlags(&ev, hipEventDisableTiming),
             "cancel events");
-    Check(hipStreamCreateWithFlags(&e->side_, hipStreamNonBlocking),
-          "side stream");
     Check(hipStreamCreateWithFlags(&e->idx_side_, hipStreamNonBlocking),
           "indexer stream");
     for (auto* ev :
@@ -1196,14 +1189,17 @@ std::unique_ptr<Engine> Engine::Load(
     e->gdp_sync_ =
         Alloc<unsigned>(sync_bytes / sizeof(unsigned), "GDP decode counters");
     e->owned_.push_back(e->gdp_sync_);
-    Check(hipMemset(e->gdp_sync_, 0, sync_bytes), "GDP decode counters");
+    Check(hipMemsetAsync(e->gdp_sync_, 0, sync_bytes, e->stream_),
+          "GDP decode counters");
     e->gdp_pairs_ = Alloc<unsigned>(1, "GDP pair count");
     e->owned_.push_back(e->gdp_pairs_);
-    Check(hipMemset(e->gdp_pairs_, 0, sizeof(unsigned)), "GDP pair count");
+    Check(hipMemsetAsync(e->gdp_pairs_, 0, sizeof(unsigned), e->stream_),
+          "GDP pair count");
     e->down_done_ = Alloc<unsigned>(1, "down block count");
     e->owned_.push_back(e->down_done_);
-    Check(hipMemset(e->down_done_, 0, sizeof(unsigned)), "down block count");
-    e->prefetch_ = PrefetchAllowed();
+    Check(hipMemsetAsync(e->down_done_, 0, sizeof(unsigned), e->stream_),
+          "down block count");
+    Check(hipStreamSynchronize(e->stream_), "GDP decode counters");
     return e;
   } catch (const std::exception& ex) {
     if (error != nullptr)
@@ -1375,8 +1371,12 @@ void Engine::Down(Scratch& sc, const DeviceBlock& b, const hipk::Q8Matrix& w,
     st = stream_;
   if (!sc.prefill && b.down_col.qs != nullptr && rows <= hipk::kColGemvTokens &&
       b.down_col.n == w.n) {
-    down_queued_ += hipk::ColGemvQ8(st, b.down_col, sc.hid, kLdHid, sc.upd,
-                                    kLdU, rows, col_scratch_, down_done_);
+    unsigned* const done =
+        side_concurrent_ && st == stream_ ? down_done_ : nullptr;
+    const unsigned blocks = hipk::ColGemvQ8(
+        st, b.down_col, sc.hid, kLdHid, sc.upd, kLdU, rows, col_scratch_, done);
+    if (done != nullptr)
+      down_queued_ += blocks;
     return;
   }
   if (sc.prefill)
@@ -1749,10 +1749,9 @@ const hipk::Q8Matrix* Engine::NextInput(const DeviceBlock& b) const {
 
 void Engine::PrefetchInput(const DeviceBlock& b, int rows) {
   // Wider passes have no idle DRAM there: their experts end last.
-  if (!prefetch_)
-    return;
   const hipk::Q8Matrix* const w = NextInput(b);
-  if (side_ == nullptr || w == nullptr || rows > hipk::kColGemvTokens)
+  if (!side_concurrent_ || side_ == nullptr || w == nullptr ||
+      rows > hipk::kColGemvTokens)
     return;
   hipk::PrefetchRanges p;
   AddHead(p, *w, kPrefetchInputBytes);
@@ -1760,7 +1759,7 @@ void Engine::PrefetchInput(const DeviceBlock& b, int rows) {
 }
 
 void Engine::PrefetchAfterGdp(const DeviceBlock& b) {
-  if (!prefetch_)
+  if (!side_concurrent_)
     return;
   hipk::PrefetchRanges p;
   if (b.kind.ffn == Ffn::kDense) {
@@ -1791,7 +1790,7 @@ bool Engine::QueueExperts(const DeviceBlock& b, Scratch& sc, int rows,
                hipk::Epilogue::kStore);
   if (!routes_only) {
     RunExperts(b, sc, rows, add_later);
-  } else if (prefetch_ && b.kind.mixer == Mixer::kMqa) {
+  } else if (side_concurrent_ && b.kind.mixer == Mixer::kMqa) {
     // The experts wait for the indexer's small launches, which leave the
     // DRAM idle.
     hipk::PrefetchRanges p;
@@ -1987,7 +1986,7 @@ void Engine::Block(Session& s, Scratch& sc, int il, int rows,
   // launches they would also take every wave slot first.)
   const bool add_later = il + 1 < static_cast<int>(blocks_.size());
   const bool hold =
-      prefetch_ && !sc.prefill && rows == 1 && sc.lanes == nullptr;
+      side_concurrent_ && !sc.prefill && rows == 1 && sc.lanes == nullptr;
   if (moe && !f16_reads)
     sc.routed = QueueExperts(b, sc, rows, sc.xs, add_later, nullptr, hold);
   sc.experts_held = hold && moe && sc.routed;
@@ -2063,8 +2062,8 @@ void Engine::Block(Session& s, Scratch& sc, int il, int rows,
     }
     // Blocks without routed experts leave side_ and, once the projection is
     // read, the DRAM idle.
-    const bool ahead = b.kind.ffn != Ffn::kMoe && side_ != nullptr &&
-                       rows <= hipk::kColGemvTokens;
+    const bool ahead = side_concurrent_ && b.kind.ffn != Ffn::kMoe &&
+                       side_ != nullptr && rows <= hipk::kColGemvTokens;
     a.pairs_done = sc.experts_held || ahead ? gdp_pairs_ : nullptr;
     mega = hipk::GdpLayerMega(st, a);
     if (ahead && mega != hipk::GdpMegaRan::kNo)
