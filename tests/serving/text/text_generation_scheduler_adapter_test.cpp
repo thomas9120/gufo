@@ -1,44 +1,8 @@
-#include "src/cli/text/measure_run.hpp"
 #include "tests/serving/text/text_generation_scheduler_test_support.hpp"
 #include "tests/support/doctest.hpp"
+#include "tests/support/text/measure_run.hpp"
 
 namespace {
-
-TEST_CASE("TestOrdinaryAdapterRound") {
-  // Odd rows use A, even rows use B. Survivors remain runnable in turn order.
-  std::deque<int> rows{1, 2, 3, 4, 5, 6};
-  std::size_t remaining = 0;
-  auto take = [&](auto eligible) {
-    std::vector<int> batch;
-    gufo::server::detail::TakeCompatibleDecoders(
-        rows, remaining, rows.size(), batch, eligible,
-        [](int a, int b) { return a % 2 == b % 2; },
-        [](std::size_t) { return std::size_t{2}; });
-    rows.insert(rows.end(), batch.begin(), batch.end());
-    return batch;
-  };
-  auto any = [](int) { return true; };
-  std::vector<int> turns;
-  while (turns.size() < 6) {
-    auto batch = take(any);
-    turns.insert(turns.end(), batch.begin(), batch.end());
-  }
-  Expect(turns == std::vector<int>{1, 3, 2, 4, 5, 6},
-         "six distinct turns before any repeat");
-  rows = {1, 2, 3, 4, 5, 6};
-  remaining = 0;
-  Expect(take([](int r) { return r == 2 || r == 6; }) == std::vector<int>{2, 6},
-         "ordinary due-only group skips non-due peers");
-  rows.push_back(7);
-  Expect(take([](int r) { return r == 7; }) == std::vector<int>{7} &&
-             remaining == 4,
-         "new due arrival does not consume an outstanding turn");
-  gufo::server::detail::RetireStoppedDecoders(
-      rows, remaining, rows.size(), [](int r) { return r == 3 || r == 6; });
-  Expect(take(any) == std::vector<int>{1, 5} &&
-             take(any) == std::vector<int>{4} && remaining == 0,
-         "cancellation on either side preserves the round");
-}
 
 TEST_CASE("TestOrdinaryAdapterTurnsOnRunner") {
   using namespace gufo;
@@ -369,7 +333,7 @@ public:
     reg.mixed_decode = true;
     return reg;
   }
-  // The host must ignore the opt-in on a steering vector.
+  // Steering vectors opt in with the same mixed_decode capability.
   gufo::ext::TextLoraRegistration RegisterSteering(
       const std::string& path, gufo::ext::TextAdapterKind kind) override {
     auto reg = AdapterRunner::RegisterSteering(path, kind);
@@ -469,12 +433,41 @@ TEST_CASE("Mixed decode groups leave selection identity exact") {
       CHECK_FALSE(a.DecodeCompatible(request(other)));
     }
   }
-  server::TextLoraRegistry steering(
-      runner, {{{"s", 1, ext::TextAdapterKind::kSteeringAblation}}, false});
-  CHECK_FALSE(server::RequestLora(steering.Admit({}), nullptr)
-                  .DecodeCompatible(server::RequestLora(
-                      steering.Admit(std::span(&off, 1)), nullptr)));
+  for (auto kind : {ext::TextAdapterKind::kSteeringAblation,
+                    ext::TextAdapterKind::kSteeringAddition}) {
+    const auto alt = kind == ext::TextAdapterKind::kSteeringAblation
+                         ? ext::TextAdapterKind::kSteeringAddition
+                         : ext::TextAdapterKind::kSteeringAblation;
+    for (bool multiple : {false, true}) {
+      ext::TextLoraOptions files{{{"s", 1, kind}}, false};
+      if (multiple)
+        files.files.push_back({"s", 0, alt});
+      server::TextLoraRegistry steering(runner, files);
+      const server::RequestLora steered(steering.Admit({}), nullptr);
+      const server::RequestLora stock(steering.Admit(std::span(&off, 1)),
+                                      nullptr);
+      const server::RequestLora scaled(steering.Admit(std::span(&half, 1)),
+                                       nullptr);
+      CHECK_FALSE(stock.Compatible(steered));
+      CHECK(steered.Selection() != stock.Selection());
+      CHECK(steered.Selection() != scaled.Selection());
+      CHECK(steered.DecodeCompatible(stock) == !multiple);
+      CHECK(stock.DecodeCompatible(scaled) == !multiple);
+      CHECK(scaled.DecodeCompatible(steered) == !multiple);
+      if (multiple) {
+        const server::RequestLora second(steering.Admit(std::span(&other, 1)),
+                                         nullptr);
+        CHECK_FALSE(stock.DecodeCompatible(second));
+        CHECK_FALSE(steered.DecodeCompatible(second));
+      }
+    }
+  }
   AdapterRunner strict(control);
+  server::TextLoraRegistry strict_steering(
+      strict, {{{"s", 1, ext::TextAdapterKind::kSteeringAblation}}, false});
+  CHECK_FALSE(server::RequestLora(strict_steering.Admit({}), nullptr)
+                  .DecodeCompatible(server::RequestLora(
+                      strict_steering.Admit(std::span(&off, 1)), nullptr)));
   server::TextLoraRegistry registry(strict, {{{"a", 1}}, false});
   CHECK_FALSE(server::RequestLora(registry.Admit({}), nullptr)
                   .DecodeCompatible(server::RequestLora(
@@ -832,7 +825,7 @@ public:
 };
 
 // The runs of `gufo bench` on the shared engine; Rust makes the table of them
-// (src/cli/dispatch/src/bench_run.rs).
+// (src/cli/src/bench/run.rs).
 TEST_CASE("TestSharedBenchWithAndWithoutAdapters") {
   using namespace gufo;
   for (bool adapted : {false, true}) {

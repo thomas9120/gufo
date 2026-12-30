@@ -271,13 +271,59 @@ tolerances, not bit-identical upstream sampler parity.
 
 ## Vision
 
+The encoder is shared with [Flash-Next](../qwen3.8-flash-next/QUALITY.md#vision)
+and Qwen4 35B-A3B. December 26, 2026: its embeddings against the official
+Transformers operators in FP32, over the **same converted BF16 GGUF**, as
+relative L2. The control is the official implementation in BF16:
+
+| Sidecar and image | Official BF16 | Main `980c94b92` | New |
+| --- | ---: | ---: | ---: |
+| 27B, photo 640x480 | 2.75% | 1.88% | 0.09% |
+| 27B, receipt 416x608 | 3.89% | 3.31% | 0.20% |
+| 27B, photo 1024x1024 | 1.77% | 1.90% | 0.08% |
+| Flash-Next, photo 1280x864 | 6.95% | 7.07% | 0.39% |
+| Flash-Next, texture 5984x64 | 2.85% | 2.80% | 0.13% |
+| Qwen4, photo 1280x864 | 7.99% | 8.40% | 0.25% |
+| Qwen4, photo 2048x1376 | 6.70% | 6.83% | 0.24% |
+| Qwen4, pattern 3200x2400 | not run | 8.18% | 0.36% |
+| Qwen4, texture 4096x4096 | not run | 2.77% | 0.13% |
+
+Embeddings therefore differ from earlier Gufo versions, and greedy replies can
+too. On 200 rendered images with known answers (small text, counting, grids,
+tables, a label in noise), Qwen4 Q4 scores 0.889 against 0.876 on main, Qwen4
+Q8 0.889 against 0.882 and Flash-Next 0.902 against 0.900. Grids, tables and
+labels are at 100% on both sides, so that text and counting decide. On 60
+prompts with 4 to 9 images, all images are described correctly in 58 for Q4 and
+58 for Flash-Next, against 58 and 59 on main.
+
+With many images, a reply can leave one out, whichever encoder runs. Prompts
+with a missing description, of 240 per model with 5 to 9 images, a third of the
+prompts only variants of six photos:
+
+| Model | Main | New | Official FP32 embeddings |
+| --- | ---: | ---: | ---: |
+| Qwen4 Q4 | 13 | 8 | 6 |
+| Qwen4 Q8 | 10 | 13 | 8 |
+| Flash-Next Q4 | 1 | 1 | 1 |
+
+In pairs, 14 prompts fail only with the new encoder and 16 only on main
+(sign test p = 0.86); against the official embeddings it is 17 to 10
+(p = 0.25). The test counts descriptions and does not check their content.
+
+One other reply got worse. Qwen4 Q8 sees no pattern in the 3200x2400 pattern
+of gufo-org/gufo#2582, which main describes; with the embeddings of the official
+FP32 operators in the same server, Q8 sees none either.
+
+`qwen_vision_kernels_hip_test` compares every kernel with FP64 loops, and
+`qwen_vision_prepare_test` checks that images encoded together or after a
+cancellation keep their exact embeddings. These controls cannot detect
+conversion errors.
+
 Earlier Q4/Q8 AR and DFlash2 checks cover multi-image, sampled/greedy C4,
 cancellation, generated-history continuation and disk restart. The current
 component migration retains a strict Q4 cold-prefill versus decoded-history
 failure; see [the current status](#component-serving-migration). Q8 also requires exact
-cold/live/restored continuation logits. Encoder controls use official
-Transformers operators over the **same converted BF16 GGUF**; they cannot detect
-conversion errors. Flash-Next has a separate [vision limit](../qwen3.8-flash-next/QUALITY.md#vision).
+cold/live/restored continuation logits.
 Q4/Q8 image snapshots restored after cancellation inside the image encoder or
 text prefill match all target logits exactly; token-limit endings and stripped
 tool reasoning retain the compatible conversation prefix.
@@ -331,6 +377,14 @@ nix develop -c python3 tools/qwen27b/check.py serving \
   --model "$MODEL" --dflash-model "$DRAFT"
 ```
 
+The vision oracle compares a trace of `qwen27b_vision_test`:
+
+```sh
+qwen27b_vision_test "$MMPROJ" "$IMAGE" "$TRACE" 5120  # Output width: 5120, 2560 or 2048.
+python3 tools/qwen27b/vision_reference.py --source "$TRANSFORMERS" \
+  --mmproj "$MMPROJ" --image "$IMAGE" --trace "$TRACE" --output report.json
+```
+
 [Draft oracle](../../../../tools/qwen27b/dflash_reference.py),
 [vision oracle](../../../../tools/qwen27b/vision_reference.py) and
 [vision serving checks](../../../../tools/qwen27b/vision_check.py) retain source
@@ -346,15 +400,16 @@ fixed before interpreting any numerical difference.
 
 ## Benchmark method
 
-Gufo Q4 rows were refreshed December 24, 2026 on `33cb475f`; Q8 rows date from
+Gufo Q4 rows were refreshed December 30, 2026 on `5efa445e`; Q8 rows date from
 October 19 on `11813e51` (#660, rebased on `23fd87dc`); llama.cpp retains
 September 23 measurements. One warmed sample per point, greedy, thinking off,
 `performance` platform profile or CPU governor.
-Single-user rows use pp2048/tg128 and cached depths of 4K–252K (Q4) or
+Single-user rows use pp2048/tg128 and cached depths of 0–252K (Q4) or
 0–128K (Q8). Each mode creates
 its own eight-token prefix reply; histories can differ across engines.
-Q4 concurrency uses the pp2048 prompts. In the December 24 run, every AR and
-DFlash2 concurrency completion matches the Gufo AR C1 output. Q8 concurrency uses the older
+Q4 concurrency uses the pp2048 prompts. In the December 30 run, every AR and
+DFlash2 concurrency completion matches the Gufo AR C1 output, and the mixed
+DFlash2 output equals AR at all nine depths. Q8 concurrency uses the older
 short-prompt corpus, so its C1 is not directly comparable to single-user d0.
 Q8 AR uses repetitive text; DFlash2 uses mixed/repetitive cases. Rates sum individual decode rates.
 Loading uses cold files (`POSIX_FADV_DONTNEED`, checked with `mincore` for Q8

@@ -79,6 +79,8 @@ std::shared_ptr<Model> Model::Load(const std::string& model_path,
   engine_options.expert_cache_bytes = options.expert_cache_bytes;
   engine_options.tp = options.tp;
   engine_options.sessions = options.sessions;
+  engine_options.context = options.max_context;
+  engine_options.beside_bytes = options.beside_bytes;
   engine_options.dspark_model_path = options.dspark_model_path.empty()
                                          ? nullptr
                                          : options.dspark_model_path.c_str();
@@ -339,11 +341,6 @@ bool Model::EnableImageRouting(std::string* error_msg) {
 }
 
 ext::TextLoraRegistration Model::RegisterLora(const std::string& path) {
-  // Serving refuses TP2 adapters too; a rank holds slices of these
-  // projections and its FFN down paths skip the updates.
-  if (options_.tp)
-    throw std::invalid_argument(path +
-                                ": text LoRA is not supported under TP2");
   const ds41_weights& weights = *engine_->weights;
   std::vector<lora::TextSite> sites;
   for (std::uint32_t il = 0; il < DS41_N_LAYER; ++il) {
@@ -352,12 +349,14 @@ ext::TextLoraRegistration Model::RegisterLora(const std::string& path) {
                              std::uint64_t experts) {
       if (w == nullptr)
         return;
+      const bool sliced = ds41_tensor_is_slice(w);
       sites.push_back(
           {std::string(w->name.ptr, w->name.len),
            il * DS41_N_LORA_SITES + static_cast<std::uint32_t>(site),
            experts > 1 ? lora::TextLayout::ExpertStack
                        : lora::TextLayout::Dense,
-           w->dim[0], w->dim[1], experts});
+           w->dim[0], ds41_tensor_full_rows(w), experts, sliced,
+           sliced ? std::uint64_t{w->first_row} : 0, sliced ? w->dim[1] : 0});
     };
     declare(DS41_LORA_ATTN_OUTPUT_B, layer.attn_output_b, 1);
     declare(DS41_LORA_FFN_DOWN_SHEXP, layer.ffn_down_shexp, 1);
@@ -488,6 +487,10 @@ bool Session::CanContinue(std::size_t prompt_end) const {
   return prompt_end <= std::numeric_limits<std::uint32_t>::max() &&
          ds41_session_can_continue(session_,
                                    static_cast<std::uint32_t>(prompt_end));
+}
+
+bool Session::HasLogits() const {
+  return ds41_session_has_logits(session_);
 }
 
 bool Session::DsparkStep(std::size_t max_tokens, std::uint32_t max_draft_tokens,

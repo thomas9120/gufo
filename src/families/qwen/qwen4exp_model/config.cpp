@@ -10,8 +10,6 @@
 namespace gufo::models::qwen4exp {
 namespace {
 
-constexpr std::string_view kArchitecture = "qwen4exp";
-
 /// Reports the first failure of Config::Validated.
 struct Failure {
   std::string* error;
@@ -88,17 +86,17 @@ struct Reader {
 
 std::optional<Config> Config::FromGguf(const core::GgufReader& gguf,
                                        bool require_trunk,
-                                       std::string* error_msg) {
+                                       std::string* error_msg,
+                                       std::string_view architecture) {
   Reader r{gguf, error_msg};
-  if (gguf.GetMetadataString("general.architecture") != kArchitecture) {
-    r.Fail("GGUF architecture is not qwen4exp");
+  if (gguf.GetMetadataString("general.architecture") != architecture) {
+    r.Fail("GGUF architecture is not " + std::string(architecture));
     return std::nullopt;
   }
 
   Config c;
-  const std::string_view p = "qwen4exp.";
   auto key = [&](std::string_view suffix) {
-    return std::string(p) + std::string(suffix);
+    return std::string(architecture) + "." + std::string(suffix);
   };
 
   c.num_layers_all = r.U32(key("block_count"));
@@ -301,9 +299,9 @@ std::optional<Config> Config::Validated(Config c, bool require_trunk,
       c.head_dim == 256 && c.rotary_dim == 64 &&
       c.rope_sections == std::array<std::uint32_t, 4>{11, 11, 10, 0} &&
       c.indexer_heads == 4 && c.indexer_head_dim == 128 &&
-      c.indexer_top_k == 2048 && c.compress_ratio == 4 &&
-      c.ssm_conv_kernel == 4 && c.ssm_head_dim == 128 &&
-      c.ssm_num_k_heads == 16 &&
+      c.indexer_top_k == Config::kIndexerTopK &&
+      c.compress_ratio == Config::kCompressRatio && c.ssm_conv_kernel == 4 &&
+      c.ssm_head_dim == 128 && c.ssm_num_k_heads == 16 &&
       (c.ple_layer < 0 ||
        (c.ple_ngram_size == 3 && c.ple_heads_per_ngram == 8 &&
         c.ple_conv_kernel == 4));

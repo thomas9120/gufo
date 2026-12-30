@@ -5,8 +5,12 @@ set(QWEN4EXP_MMQ_SOURCES
   qwen4exp_mmq.hip.cpp
   mmid.hip.cpp
   head_screen.hip.cpp
+  head_sketch_estimate.hip.cpp
   q6k_head_screen.hip.cpp
+  bf16_head_screen.hip.cpp
   mmvq.hip.cpp
+  dense_fused.hip.cpp
+  moe_fused.hip.cpp
   moe_wave32.hip.cpp
   quantize.hip.cpp)
 

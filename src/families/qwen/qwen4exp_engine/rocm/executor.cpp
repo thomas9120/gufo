@@ -3,6 +3,7 @@
 #include "src/families/qwen/qwen4exp_engine/rocm/executor_internal.hpp"
 #include "src/platform/os/module.hpp"
 #include "src/runtime/hip/arch.hpp"
+#include "src/runtime/hip/buffer_sink.hpp"
 
 namespace gufo::models::qwen4exp::rocm {
 
@@ -592,12 +593,15 @@ void Session::Reset(bool reuse_scratch) {
 }
 
 Executor::~Executor() {
+  if (counting_)
+    return;  // it never owned anything
   // Readers write pinned staging memory; drain them before freeing it,
   // including when a forward failed before reaching PLE.
   if (ple_pending_ || prefetch_.pending) {
     (void)ngram_->WaitRead();
   }
   (void)hipFree(batch_logits_);
+  (void)hipFree(batch_steer_scales_);
   (void)hipFree(attn_batch_table_);
   (void)hipFree(attn_batch_partials_);
   (void)hipFree(attn_batch_lists_);
@@ -612,6 +616,8 @@ Executor::~Executor() {
   for (void* p : allocations_) {
     (void)hipFree(p);
   }
+  for (const auto& [key, plan] : step_plans_)
+    (void)hipFree(plan.device);
   host_allocations_.Reset();
   if (blas_ != nullptr) {
     (void)hipblasDestroy(blas_);
@@ -632,6 +638,295 @@ Executor::~Executor() {
     qwen4exp_mmq_release_stream(stream_);
     (void)hipStreamDestroy(stream_);
   }
+}
+
+void Executor::SetWidths(const Options& options, std::string* error_msg) {
+  options_.max_batch = std::max<std::uint32_t>(1, options.max_batch);
+  narrow_batch_ = options.narrow_batch == 0
+                      ? options_.max_batch
+                      : std::min(options.narrow_batch, options_.max_batch);
+  if (model_->tp_world_size() > 1) {
+    options_.max_batch = std::min(options_.max_batch, 2 * narrow_batch_);
+  } else if (narrow_batch_ < options_.max_batch) {
+    // Wide passes run on their own scratch, mapped only while they run
+    // (#952), at the narrowest of several widths that fits. Without demand
+    // mapping, every pass is narrow.
+    std::size_t rows = 0;
+    for (std::uint32_t width =
+             (narrow_batch_ / kWideSetStep + 1) * kWideSetStep;
+         width < options_.max_batch; width += kWideSetStep)
+      wide_set_rows_.push_back(width);
+    wide_set_rows_.push_back(options_.max_batch);
+    for (const auto width : wide_set_rows_)
+      rows += width;
+    if (!counting_)
+      scratch_arena_ = gufo::mem::ScratchArena::Reserve(
+          rows * kArenaRowBytesBound, error_msg);
+    if (counting_ ? !gufo::mem::DemandMapped() : !scratch_arena_) {
+      options_.max_batch = narrow_batch_;
+      wide_set_rows_.clear();
+    }
+  }
+  options_.max_logit_rows =
+      std::clamp<std::uint32_t>(options.max_logit_rows, 1, options_.max_batch);
+  options_.max_speculative = std::clamp<std::uint32_t>(
+      options.max_speculative, 1, options_.max_logit_rows);
+  options_.max_verify = std::clamp<std::uint32_t>(
+      options.max_verify == 0 ? options_.max_speculative : options.max_verify,
+      options_.max_speculative, options_.max_logit_rows);
+  context_capacity_ = std::max(config().context_length, options.max_context);
+}
+
+void Executor::SetRoutes(const Options& options) {
+  int device;
+  hipDeviceProp_t properties;
+  halo_wave32_ = hipGetDevice(&device) == hipSuccess &&
+                 hipGetDeviceProperties(&properties, device) == hipSuccess &&
+                 properties.warpSize == 32 &&
+                 gufo::hip::IsStrixHalo(properties.gcnArchName);
+  halo_mtp_ = halo_wave32_ && speculative();
+  // An extension's stages may read the recurrent state themselves.
+  default_stages_ =
+      options.stages == nullptr ||
+      typeid(*options.stages) == typeid(ext::qwen::qwen4exp::Stages);
+}
+
+bool Executor::TakeBuffers(hip::BufferSink& sink) {
+  if (dflash2()) {
+    const std::size_t row = DflashFeatureValues() * sizeof(_Float16);
+    if (!sink.Loose(&dflash_small_, kWideRows * row, "DFlash2 features",
+                    /*heap=*/true) ||
+        !sink.Loose(&dflash_wide_,
+                    (kMaxPassCheckpoints + 1) * kDflashPrefillRows * row,
+                    "DFlash2 features", /*heap=*/true))
+      return false;
+  }
+  const Config& c = config();
+  // Pinned host staging serves both scratch sets: T is the widest pass.
+  const std::size_t T = options_.max_batch;
+  const std::size_t Tn = narrow_batch_;
+  const std::size_t hc_dim = c.HcDim();
+  const std::size_t hidden = c.hidden_size;
+  const std::size_t slots = T * c.num_experts_used;
+  Scratch& s = s_;
+  const auto f32 = [&](std::size_t n) { return sink.Take<float>(n); };
+  for (void*& slot : s.x_q8) {
+    slot = sink.Take<std::uint8_t>(qwen4exp_mmq_q8_1_bytes(
+        static_cast<int>(kVecBatch), static_cast<int>(model_->max_q8_cols())));
+  }
+  s.head_q8 = sink.Take<std::uint8_t>(qwen4exp_mmq_q8_1_bytes(
+      qwen4exp_mmq_q6_K_head_rows(), static_cast<int>(model_->max_q8_cols())));
+  const auto q8_1 = [&](std::size_t k) {
+    return sink.Take<std::uint8_t>(qwen4exp_mmq_q8_1_bytes(
+        static_cast<int>(kVecBatch), static_cast<int>(k)));
+  };
+  // The fused mixer's rows (kFusedMixerRows).
+  const auto mixer_q8_1 = [&](std::size_t k) {
+    return sink.Take<std::uint8_t>(qwen4exp_mmq_q8_1_bytes(
+        static_cast<int>(kFusedMixerRows), static_cast<int>(k)));
+  };
+  s.xn_q8_1 = mixer_q8_1(hc_dim);
+  s.lo_q8_1 = mixer_q8_1(c.hc_low_rank);
+  s.mixed_q8_1 = q8_1(hidden);
+  s.gdn_q8_1 = q8_1(c.SsmValueDim());
+  s.ctx_q8_1 = q8_1(c.AttentionQDim());
+  hc_fused_state_ =
+      sink.Take<std::uint8_t>(options_.ops->hc_mix_q8_fused_state_bytes());
+  mix_zeros_ = sink.Take<float>(std::size_t{kFusedMixerRows} * hidden);
+  gdn_fused_state_ = sink.Take<std::uint8_t>(GdnFusedStateBytes());
+  c11_claims_ = sink.Take<std::uint32_t>(1);
+  step_progress_ = sink.Take<StepProgress>(1);
+  // One independent counter block per active GDN request.
+  gdn_batch_fused_state_ =
+      sink.Take<std::uint8_t>(kDecodeSessions * GdnFusedStateBytes());
+  router_fused_state_ = sink.Take<std::uint8_t>(RouterFusedStateBytes());
+  router_batch_state_ = sink.Take<std::uint8_t>(RouterBatchStateBytes());
+  {
+    // moe_route.hpp: two counters and two lists of MoeBatchGroup (18 ints)
+    // per slot; the order is sorted ids, slot of rank, and the runs.
+    const std::size_t slots = std::size_t{kRouteRows} * c.num_experts_used;
+    route_groups_ = sink.Take<std::int32_t>(2 + 2 * slots * 18);
+    route_order_ = sink.Take<std::int32_t>(3 * slots + 1);
+    moe_side_q8_bytes_ =
+        qwen4exp_mmq_q8_1_bytes(static_cast<int>(kRouteRows + kVecBatch),
+                                static_cast<int>(model_->max_q8_cols()));
+    moe_side_q8_ = sink.Take<std::uint8_t>(moe_side_q8_bytes_);
+  }
+  if (c.ple_layer >= 0)
+    ple_emb_dev_ =
+        sink.Take<float>(std::size_t{kRouteRows} * c.PleEmbeddingDim());
+  moe_down_q8_state_ =
+      sink.Take<std::uint32_t>(std::size_t{32} * (kMoeDownQ8Rows / 32));
+  indexer_fused_state_ = sink.Take<std::uint8_t>(IndexerFusedStateBytes());
+  mask_words_ = c.SparseMaskWords(context_capacity_);
+  // Keep score/selection traffic near the device cache size. Captured
+  // verification still needs all its rows at the maximum context.
+  const std::size_t score_stride = std::size_t{mask_words_} * 32;
+  select_score_floats_ =
+      std::max(kVecBatch * score_stride,
+               std::min(std::size_t{5 * 1024 * 1024}, 512 * score_stride));
+  s.scores = f32(select_score_floats_ + kSelectScoreExtraFloats);
+  s.select_deep = nullptr;
+  if (c.compress_ratio != 0 &&
+      context_capacity_ / c.compress_ratio >= kSelectDeepMinBlocks)
+    s.select_deep =
+        sink.Take<std::uint8_t>(SelectDeepScratchBytes(kSelectDeepRows));
+  s.attn_partials = f32(static_cast<std::size_t>(kVecBatch) * c.num_heads *
+                        kAttnSplits * (c.head_dim + 2));
+  s.attn_lists = sink.Take<std::uint32_t>(std::size_t{kVecBatch} *
+                                          (c.indexer_top_k / c.compress_ratio));
+  s.attn_counts = sink.Take<std::uint32_t>(kVecBatch);
+  if (c.ple_layer >= 0) {
+    s.ple_history_scratch =
+        f32(static_cast<std::size_t>(c.PleConvHistory()) * hc_dim);
+    // The quantizer reads each n-gram row once. On this UMA target it can
+    // consume the coherent reader buffer directly, without another device
+    // allocation or upload. Its address stays fixed for graph replay; the
+    // next-chunk prefetch uses separate storage until this forward finishes.
+    // Both scratch sets share it, so it holds the widest pass.
+    void* pinned = nullptr;
+    if (!sink.Pinned(&pinned, T * c.PleEmbeddingDim() * sizeof(float),
+                     "pinned n-gram buffer",
+                     hipHostMallocMapped | hipHostMallocCoherent)) {
+      return false;
+    }
+    host_emb_ = static_cast<float*>(pinned);
+    if (!sink.Mapped(&s.ple_emb, pinned, "mapped n-gram buffer")) {
+      return false;
+    }
+    host_rows_.resize(T * c.ple_heads);
+  }
+  s.expert_counts = sink.Take<std::uint32_t>(c.num_experts);
+  s.routed_bounds = sink.Take<std::int32_t>(c.num_experts + 1);
+  s.routed_cursors = sink.Take<std::int32_t>(c.num_experts);
+  // Buffers with a row per pass token, whole at the narrow width.
+  if (!CarveRowScratch(s, Tn, [&](std::size_t bytes) -> void* {
+        return sink.Take<std::uint8_t>(bytes);
+      }))
+    return false;
+  // Hooks and DFlash2 captures read every layer of one batch: such a model
+  // keeps passes of one narrow batch.
+  namespace qwen4exp_ext = ext::qwen::qwen4exp;
+  const bool whole_passes =
+      dflash2() || (options_.stage_hooks & (qwen4exp_ext::kPromptLayers |
+                                            qwen4exp_ext::kReduceOutputs)) != 0;
+  if (model_->tp_world_size() > 1 && !whole_passes) {
+    Scratch& pair = pair_.scratch;
+    pair.tokens = sink.Take<std::int32_t>(Tn);
+    pair.res = f32(Tn * hc_dim);
+    if (s.res16 != nullptr)
+      pair.res16 = sink.Take<std::uint16_t>(Tn * hc_dim);
+    pair.inject = f32(Tn * c.hc_count * HcInjectParts(hidden));
+    pair.block_out = f32(Tn * hidden);
+    pair_.control = sink.Take<Session::Control>(1);
+  }
+  // A prefill pass's head also takes its checkpoints' last rows.
+  s.logits = f32(static_cast<std::size_t>(HeadRowCapacity()) * c.vocab_size);
+  {
+    void* control = nullptr;
+    void* tokens = nullptr;
+    void* logits = nullptr;
+    // The second control buffer is for the second batch of ForwardPair.
+    if (!sink.Pinned(&control, 2 * sizeof(Session::Control),
+                     "pinned control buffer") ||
+        !sink.Pinned(&tokens, T * sizeof(std::int32_t),
+                     "pinned token buffer") ||
+        !sink.Pinned(&logits,
+                     static_cast<std::size_t>(options_.max_logit_rows) *
+                         c.vocab_size * sizeof(float),
+                     "pinned logits buffer")) {
+      return false;
+    }
+    void* counts = nullptr;
+    if (!sink.Pinned(&counts, c.num_experts * sizeof(std::uint32_t),
+                     "pinned expert counts")) {
+      return false;
+    }
+    counts_host_ = static_cast<std::uint32_t*>(counts);
+    void* tiles = nullptr;
+    if (!sink.Pinned(&tiles,
+                     3 * RoutedTileCapacity(slots, c) * sizeof(std::int32_t),
+                     "pinned routed tile map")) {
+      return false;
+    }
+    tiles_host_ = static_cast<std::int32_t*>(tiles);
+    tiles_host_capacity_ = 3 * RoutedTileCapacity(slots, c);
+    control_host_ = static_cast<Session::Control*>(control);
+    tokens_host_ = static_cast<std::int32_t*>(tokens);
+    logits_host_ = static_cast<float*>(logits);
+  }
+  if (model_->has_mtp() || dflash2()) {
+    // Proposal reduction partials and packed verification winners reuse it.
+    s.mtp_argmax =
+        sink.Take<ArgmaxCandidate>(std::max(kArgmaxParts, kDecodeBatchRows));
+    s.draft_head_ids = sink.Take<std::int32_t>(kDraftHeadRows);
+    const auto candidate_ids = std::max<std::size_t>(
+        MtpCandidateWorkspaceSize(c.vocab_size),
+        options_.max_speculative * kArgmaxParts *
+            sizeof(PenaltyArgmaxCandidate) / sizeof(std::uint32_t));
+    s.mtp_ids = sink.Take<std::uint32_t>(candidate_ids);
+    s.mtp_scratch_ids = sink.Take<std::uint32_t>(candidate_ids);
+    // The draft head's selection writes these from the device
+    // (SelectDraftToken, SelectDraftCandidates).
+    if (!sink.Pinned(&mtp_token_host_, 2 * sizeof(std::int32_t),
+                     "pinned draft token") ||
+        !sink.Pinned(&mtp_candidates_host_, sizeof(MtpCandidateLogits),
+                     "pinned draft candidates")) {
+      return false;
+    }
+    const auto rows = std::min<std::size_t>(7, options_.max_speculative - 1);
+    if (rows != 0) {
+      verification_ids_ = sink.Take<std::uint32_t>(
+          rows * MtpCandidateWorkspaceSize(c.vocab_size));
+      verification_scratch_ids_ = sink.Take<std::uint32_t>(
+          rows * MtpCandidateWorkspaceSize(c.vocab_size));
+      const auto mask_words = (c.vocab_size + 31U) / 32U;
+      verification_allowed_masks_ = sink.Take<std::uint32_t>(rows * mask_words);
+      const auto candidates = rows * (kMtpCandidates + kCompactPenaltyLimit);
+      verification_candidates_ =
+          sink.Take<sampling::LogitCandidate>(candidates);
+      if (!sink.Pinned(&verification_allowed_masks_host_,
+                       rows * mask_words * sizeof(std::uint32_t),
+                       "pinned verification constraint masks") ||
+          !sink.Pinned(&verification_candidates_host_,
+                       candidates * sizeof(sampling::LogitCandidate),
+                       "pinned verification candidates") ||
+          !sink.Loose(
+              &verification_penalties_,
+              rows * kCompactPenaltyLimit * sizeof(sampling::TokenPenalty),
+              "verification penalties"))
+        return false;
+      verification_penalty_capacity_ = rows * kCompactPenaltyLimit;
+      verification_penalty_host_.reserve(verification_penalty_capacity_);
+    }
+  }
+  if (model_->head_screens() && !AllocateScreen(sink))
+    return false;
+  return sink.ok();
+}
+
+Executor::Need Executor::Count(const DeviceModel& planned,
+                               const Options& options, core::SessionMode mode) {
+  Executor counter;
+  counter.counting_ = true;
+  counter.model_ = &planned;
+  counter.options_ = options;
+  counter.SetWidths(options, nullptr);
+  counter.SetRoutes(options);
+  hip::CountingSink sink;
+  (void)counter.TakeBuffers(sink);
+  const auto layout =
+      counter.DeclareSessionState(mode, counter.options_.max_context);
+  const auto pages = gufo::mem::DemandMapped() ? gufo::mem::StateBytes::kPages
+                                               : gufo::mem::StateBytes::kSize;
+  const std::size_t growth =
+      gufo::mem::DemandMapped() ? layout.state.ContextBytes(pages) : 0;
+  return {.buffer_bytes = sink.bytes(),
+          .host_bytes = sink.host_bytes(),
+          .session_bytes = layout.state.Bytes(pages) - growth,
+          .session_host_bytes = layout.frontier_bytes,
+          .session_growth_bytes =
+              growth + counter.RollbackBytes(counter.options_.max_verify - 1)};
 }
 
 std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
@@ -655,52 +950,12 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   e->model_ = &model;
   e->ngram_ = ngram;
   e->options_ = options;
-  e->options_.max_batch = std::max<std::uint32_t>(1, options.max_batch);
-  e->narrow_batch_ =
-      options.narrow_batch == 0
-          ? e->options_.max_batch
-          : std::min(options.narrow_batch, e->options_.max_batch);
-  if (model.tp_world_size() > 1) {
-    e->options_.max_batch =
-        std::min(e->options_.max_batch, 2 * e->narrow_batch_);
-  } else if (e->narrow_batch_ < e->options_.max_batch) {
-    // Wide passes run on their own scratch, mapped only while they run
-    // (#952), at the narrowest of several widths that fits. Without demand
-    // mapping, every pass is narrow.
-    std::size_t rows = 0;
-    for (std::uint32_t width =
-             (e->narrow_batch_ / kWideSetStep + 1) * kWideSetStep;
-         width < e->options_.max_batch; width += kWideSetStep)
-      e->wide_set_rows_.push_back(width);
-    e->wide_set_rows_.push_back(e->options_.max_batch);
-    for (const auto width : e->wide_set_rows_)
-      rows += width;
-    e->scratch_arena_ =
-        gufo::mem::ScratchArena::Reserve(rows * kArenaRowBytesBound, error_msg);
-    if (!e->scratch_arena_) {
-      e->options_.max_batch = e->narrow_batch_;
-      e->wide_set_rows_.clear();
-    }
-  }
-  e->options_.max_logit_rows = std::clamp<std::uint32_t>(
-      options.max_logit_rows, 1, e->options_.max_batch);
-  e->options_.max_speculative = std::clamp<std::uint32_t>(
-      options.max_speculative, 1, e->options_.max_logit_rows);
-  e->options_.max_verify = std::clamp<std::uint32_t>(
-      options.max_verify == 0 ? e->options_.max_speculative
-                              : options.max_verify,
-      e->options_.max_speculative, e->options_.max_logit_rows);
+  e->SetWidths(options, error_msg);
   if (qwen4exp_mmq_init(0) != 0) {
     AssignError(error_msg, "quantized GEMM tier initialization failed");
     return nullptr;
   }
-  int device;
-  hipDeviceProp_t properties;
-  e->halo_wave32_ = hipGetDevice(&device) == hipSuccess &&
-                    hipGetDeviceProperties(&properties, device) == hipSuccess &&
-                    properties.warpSize == 32 &&
-                    gufo::hip::IsStrixHalo(properties.gcnArchName);
-  e->halo_mtp_ = e->halo_wave32_ && e->speculative();
+  e->SetRoutes(options);
   if (!Check(PrepareW8A8GemmWave64(), "wide Q8 GEMM preparation", error_msg))
     return nullptr;
   // The first greedy verification otherwise resolves the shared argmax
@@ -708,16 +963,6 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   if (e->speculative() && !Check(gufo::hip::PrepareBatchedGPUArgmax(),
                                  "MTP argmax preparation", error_msg))
     return nullptr;
-  if (e->dflash2()) {
-    const std::size_t row = e->DflashFeatureValues() * sizeof(_Float16);
-    if (!Check(hipMalloc(reinterpret_cast<void**>(&e->dflash_small_),
-                         kWideRows * row),
-               "DFlash2 features", error_msg) ||
-        !Check(hipMalloc(reinterpret_cast<void**>(&e->dflash_wide_),
-                         (kMaxPassCheckpoints + 1) * kDflashPrefillRows * row),
-               "DFlash2 features", error_msg))
-      return nullptr;
-  }
   if (!Check(hipStreamCreate(&e->stream_), "hipStreamCreate", error_msg)) {
     return nullptr;
   }
@@ -748,7 +993,6 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
     AssignError(error_msg, "executor context exceeds the model context");
     return nullptr;
   }
-  e->context_capacity_ = std::max(c.context_length, options.max_context);
   e->yarn_ = MakeYarnRope(c.rope_scaling, c.rotary_dim, c.rope_theta);
   // With YaRN configured, a session runs unscaled while it fits the native
   // context and takes the smallest whole factor covering its positions past
@@ -758,8 +1002,6 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
     e->yarn_max_ = c.rope_scaling;
     e->yarn_ = YarnRope{};  // every session starts unscaled
   }
-  // Pinned host staging serves both scratch sets: T is the widest pass.
-  const std::size_t T = e->options_.max_batch;
   const std::size_t Tn = e->narrow_batch_;
   e->blaslt_ = BlasLt::Create(e->stream_, error_msg);
   if (e->blaslt_ == nullptr) {
@@ -783,243 +1025,24 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
       }
     }
   }
-  const std::size_t hc_dim = c.HcDim();
   const std::size_t hidden = c.hidden_size;
-  const std::size_t slots = T * c.num_experts_used;
-  auto& a = e->allocations_;
-  Scratch& s = e->s_;
-  auto f32 = [&](std::size_t n) { return Alloc<float>(a, n, error_msg); };
-  for (void*& slot : s.x_q8) {
-    slot = Alloc<std::uint8_t>(
-        a,
-        qwen4exp_mmq_q8_1_bytes(static_cast<int>(kVecBatch),
-                                static_cast<int>(model.max_q8_cols())),
-        error_msg);
-  }
-  s.head_q8 = Alloc<std::uint8_t>(
-      a,
-      qwen4exp_mmq_q8_1_bytes(qwen4exp_mmq_q6_K_head_rows(),
-                              static_cast<int>(model.max_q8_cols())),
-      error_msg);
-  const auto q8_1 = [&](std::size_t k) {
-    return Alloc<std::uint8_t>(
-        a,
-        qwen4exp_mmq_q8_1_bytes(static_cast<int>(kVecBatch),
-                                static_cast<int>(k)),
-        error_msg);
-  };
-  // The fused mixer's rows (kFusedMixerRows).
-  const auto mixer_q8_1 = [&](std::size_t k) {
-    return Alloc<std::uint8_t>(
-        a,
-        qwen4exp_mmq_q8_1_bytes(static_cast<int>(kFusedMixerRows),
-                                static_cast<int>(k)),
-        error_msg);
-  };
-  s.xn_q8_1 = mixer_q8_1(hc_dim);
-  s.lo_q8_1 = mixer_q8_1(c.hc_low_rank);
-  s.mixed_q8_1 = q8_1(hidden);
-  s.gdn_q8_1 = q8_1(c.SsmValueDim());
-  s.ctx_q8_1 = q8_1(c.AttentionQDim());
-  e->hc_fused_state_ = Alloc<std::uint8_t>(
-      a, e->options_.ops->hc_mix_q8_fused_state_bytes(), error_msg);
-  e->gdn_fused_state_ = Alloc<std::uint8_t>(a, GdnFusedStateBytes(), error_msg);
-  // One per request of a decode batch (GatedDeltaNetBatch, up to eight).
-  e->gdn_batch_fused_state_ =
-      Alloc<std::uint8_t>(a, 8 * GdnFusedStateBytes(), error_msg);
-  e->router_fused_state_ =
-      Alloc<std::uint8_t>(a, RouterFusedStateBytes(), error_msg);
-  e->router_batch_state_ =
-      Alloc<std::uint8_t>(a, RouterBatchStateBytes(), error_msg);
-  {
-    // moe_route.hpp: two counters and two lists of MoeBatchGroup (18 ints)
-    // per slot; the order is sorted ids, slot of rank, and the runs.
-    const std::size_t slots = std::size_t{kRouteRows} * c.num_experts_used;
-    e->route_groups_ = Alloc<std::int32_t>(a, 2 + 2 * slots * 18, error_msg);
-    e->route_order_ = Alloc<std::int32_t>(a, 3 * slots + 1, error_msg);
-    e->moe_side_q8_bytes_ =
-        qwen4exp_mmq_q8_1_bytes(static_cast<int>(kRouteRows + kVecBatch),
-                                static_cast<int>(model.max_q8_cols()));
-    e->moe_side_q8_ = Alloc<std::uint8_t>(a, e->moe_side_q8_bytes_, error_msg);
-  }
-  if (c.ple_layer >= 0)
-    e->ple_emb_dev_ = Alloc<float>(
-        a, std::size_t{kRouteRows} * c.PleEmbeddingDim(), error_msg);
-  e->moe_down_q8_state_ = Alloc<std::uint32_t>(
-      a, std::size_t{32} * (kMoeDownQ8Rows / 32), error_msg);
-  e->indexer_fused_state_ =
-      Alloc<std::uint8_t>(a, IndexerFusedStateBytes(), error_msg);
-  e->mask_words_ = c.SparseMaskWords(e->context_capacity_);
-  // Keep score/selection traffic near the device cache size. Captured
-  // verification still needs all its rows at the maximum context.
-  const std::size_t score_stride = std::size_t{e->mask_words_} * 32;
-  e->select_score_floats_ =
-      std::max(kVecBatch * score_stride,
-               std::min(std::size_t{5 * 1024 * 1024}, 512 * score_stride));
-  s.scores = f32(e->select_score_floats_ + kSelectScoreExtraFloats);
-  s.select_deep = nullptr;
-  if (c.compress_ratio != 0 &&
-      e->context_capacity_ / c.compress_ratio >= kSelectDeepMinBlocks)
-    s.select_deep = Alloc<std::uint8_t>(
-        a, SelectDeepScratchBytes(kSelectDeepRows), error_msg);
-  s.attn_partials = f32(static_cast<std::size_t>(kVecBatch) * c.num_heads *
-                        kAttnSplits * (c.head_dim + 2));
-  s.attn_lists = Alloc<std::uint32_t>(
-      a, std::size_t{kVecBatch} * (c.indexer_top_k / c.compress_ratio),
-      error_msg);
-  s.attn_counts = Alloc<std::uint32_t>(a, kVecBatch, error_msg);
-  if (c.ple_layer >= 0) {
-    s.ple_history_scratch =
-        f32(static_cast<std::size_t>(c.PleConvHistory()) * hc_dim);
-    // The quantizer reads each n-gram row once. On this UMA target it can
-    // consume the coherent reader buffer directly, without another device
-    // allocation or upload. Its address stays fixed for graph replay; the
-    // next-chunk prefetch uses separate storage until this forward finishes.
-    // Both scratch sets share it, so it holds the widest pass.
-    void* pinned = nullptr;
-    if (!Check(e->host_allocations_.Allocate(
-                   &pinned, T * c.PleEmbeddingDim() * sizeof(float),
-                   hipHostMallocMapped | hipHostMallocCoherent),
-               "pinned n-gram buffer", error_msg)) {
-      return nullptr;
-    }
-    e->host_emb_ = static_cast<float*>(pinned);
-    if (!Check(hipHostGetDevicePointer(reinterpret_cast<void**>(&s.ple_emb),
-                                       pinned, 0),
-               "mapped n-gram buffer", error_msg)) {
-      return nullptr;
-    }
-    e->host_rows_.resize(T * c.ple_heads);
-    if (ngram)
-      ngram->ReserveGather(T * c.ple_heads);
-  }
-  s.expert_counts = Alloc<std::uint32_t>(a, c.num_experts, error_msg);
-  s.routed_bounds = Alloc<std::int32_t>(a, c.num_experts + 1, error_msg);
-  s.routed_cursors = Alloc<std::int32_t>(a, c.num_experts, error_msg);
-  // Buffers with a row per pass token, whole at the narrow width.
-  if (!e->CarveRowScratch(s, Tn, [&](std::size_t bytes) -> void* {
-        return Alloc<std::uint8_t>(a, bytes, error_msg);
-      }))
+  hip::AllocatingSink sink(e->allocations_, e->host_allocations_, error_msg);
+  if (!e->TakeBuffers(sink))
     return nullptr;
-  // Hooks and DFlash2 captures read every layer of one batch: such a model
-  // keeps passes of one narrow batch.
-  namespace qwen4exp_ext = ext::qwen::qwen4exp;
-  const bool whole_passes =
-      e->dflash2() ||
-      (options.stage_hooks &
-       (qwen4exp_ext::kPromptLayers | qwen4exp_ext::kReduceOutputs)) != 0;
-  if (model.tp_world_size() > 1 && !whole_passes) {
-    Scratch& pair = e->pair_.scratch;
-    pair.tokens = Alloc<std::int32_t>(a, Tn, error_msg);
-    pair.res = f32(Tn * hc_dim);
-    if (s.res16 != nullptr)
-      pair.res16 = Alloc<std::uint16_t>(a, Tn * hc_dim, error_msg);
-    pair.inject = f32(Tn * c.hc_count * HcInjectParts(hidden));
-    pair.block_out = f32(Tn * hidden);
-    e->pair_.control = Alloc<Session::Control>(a, 1, error_msg);
-  }
-  // A prefill pass's head also takes its checkpoints' last rows.
-  s.logits = f32(static_cast<std::size_t>(e->HeadRowCapacity()) * c.vocab_size);
-  {
-    void* control = nullptr;
-    void* tokens = nullptr;
-    void* logits = nullptr;
-    if (!Check(
-            // The second one is for the second batch of ForwardPair.
-            e->host_allocations_.Allocate(&control,
-                                          2 * sizeof(Session::Control)),
-            "pinned control buffer", error_msg) ||
-        !Check(e->host_allocations_.Allocate(&tokens, T * sizeof(std::int32_t)),
-               "pinned token buffer", error_msg) ||
-        !Check(
-            e->host_allocations_.Allocate(
-                &logits, static_cast<std::size_t>(e->options_.max_logit_rows) *
-                             c.vocab_size * sizeof(float)),
-            "pinned logits buffer", error_msg)) {
-      return nullptr;
-    }
-    void* counts = nullptr;
-    if (!Check(e->host_allocations_.Allocate(
-                   &counts, c.num_experts * sizeof(std::uint32_t)),
-               "pinned expert counts", error_msg)) {
-      return nullptr;
-    }
-    e->counts_host_ = static_cast<std::uint32_t*>(counts);
-    void* tiles = nullptr;
-    if (!Check(e->host_allocations_.Allocate(
-                   &tiles,
-                   3 * RoutedTileCapacity(slots, c) * sizeof(std::int32_t)),
-               "pinned routed tile map", error_msg)) {
-      return nullptr;
-    }
-    e->tiles_host_ = static_cast<std::int32_t*>(tiles);
-    e->tiles_host_capacity_ = 3 * RoutedTileCapacity(slots, c);
-    e->control_host_ = static_cast<Session::Control*>(control);
-    e->tokens_host_ = static_cast<std::int32_t*>(tokens);
-    e->logits_host_ = static_cast<float*>(logits);
-  }
+  e->buffer_bytes_ = sink.bytes();
+  e->host_bytes_ = sink.host_bytes();
+  if (ngram && c.ple_layer >= 0)
+    ngram->ReserveGather(std::size_t{e->options_.max_batch} * c.ple_heads);
+  if (e->mtp_candidates_host_ != nullptr)
+    std::construct_at(e->mtp_candidates_host_);
+  Scratch& s = e->s_;
   // The wide mixer route (F16 norm for the epilogue, tiled Q8 norm for the
   // W8A8 down projection) needs the four-stream geometry, 32-wide blocks and
-  // a Q8_0 down projection.
+  // a Q8_0 down projection, or packed BF16 ones, which read the F16 norm.
   e->wide_mixer_ = c.hc_count == 4 && c.hidden_size % 32 == 0 &&
                    !model.layers().empty() &&
-                   model.layers()[0].hc_ffn.down.type == GgmlType::kQ8_0;
-  if (model.has_mtp() || e->dflash2()) {
-    s.mtp_argmax = Alloc<ArgmaxCandidate>(a, kArgmaxParts, error_msg);
-    s.draft_head_ids = Alloc<std::int32_t>(a, kDraftHeadRows, error_msg);
-    const auto candidate_ids = std::max<std::size_t>(
-        MtpCandidateWorkspaceSize(c.vocab_size),
-        e->options_.max_speculative * kArgmaxParts *
-            sizeof(PenaltyArgmaxCandidate) / sizeof(std::uint32_t));
-    s.mtp_ids = Alloc<std::uint32_t>(a, candidate_ids, error_msg);
-    s.mtp_scratch_ids = Alloc<std::uint32_t>(a, candidate_ids, error_msg);
-    // The draft head's selection writes these from the device
-    // (SelectDraftToken, SelectDraftCandidates).
-    if (!Check(e->host_allocations_.Allocate(&e->mtp_token_host_,
-                                             2 * sizeof(std::int32_t)),
-               "pinned draft token", error_msg) ||
-        !Check(e->host_allocations_.Allocate(&e->mtp_candidates_host_,
-                                             sizeof(MtpCandidateLogits)),
-               "pinned draft candidates", error_msg)) {
-      return nullptr;
-    }
-    std::construct_at(e->mtp_candidates_host_);
-    const auto rows = std::min<std::size_t>(7, e->options_.max_speculative - 1);
-    if (rows != 0) {
-      e->verification_ids_ = Alloc<std::uint32_t>(
-          a, rows * MtpCandidateWorkspaceSize(c.vocab_size), error_msg);
-      e->verification_scratch_ids_ = Alloc<std::uint32_t>(
-          a, rows * MtpCandidateWorkspaceSize(c.vocab_size), error_msg);
-      const auto mask_words = (c.vocab_size + 31U) / 32U;
-      e->verification_allowed_masks_ =
-          Alloc<std::uint32_t>(a, rows * mask_words, error_msg);
-      const auto candidates = rows * (kMtpCandidates + kCompactPenaltyLimit);
-      e->verification_candidates_ =
-          Alloc<sampling::LogitCandidate>(a, candidates, error_msg);
-      if (!Check(e->host_allocations_.Allocate(
-                     &e->verification_allowed_masks_host_,
-                     rows * mask_words * sizeof(std::uint32_t)),
-                 "pinned verification constraint masks", error_msg) ||
-          !Check(e->host_allocations_.Allocate(
-                     &e->verification_candidates_host_,
-                     candidates * sizeof(sampling::LogitCandidate)),
-                 "pinned verification candidates", error_msg) ||
-          !Check(hip::AllocateDevice(&e->verification_penalties_,
-                                     rows * kCompactPenaltyLimit *
-                                         sizeof(sampling::TokenPenalty)),
-                 "verification penalties", error_msg))
-        return nullptr;
-      e->verification_penalty_capacity_ = rows * kCompactPenaltyLimit;
-      e->verification_penalty_host_.reserve(e->verification_penalty_capacity_);
-    }
-  }
-  if (model.head_planar() && !e->AllocateScreen(a, error_msg))
-    return nullptr;
-  for (void* p : a) {
-    if (p == nullptr) {
-      return nullptr;
-    }
-  }
+                   (model.layers()[0].hc_ffn.down.type == GgmlType::kQ8_0 ||
+                    model.layers()[0].hc_ffn.down.packed());
   e->narrow_s_ = s;
   e->scratch_rows_ = e->narrow_batch_;
   if (e->scratch_arena_) {
@@ -1041,9 +1064,6 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
     namespace fn = ext::qwen::qwen4exp;
     static fn::Stages gguf_stages;
     e->stages_ = options.stages != nullptr ? options.stages : &gguf_stages;
-    // An extension's stages may read the recurrent state themselves.
-    e->default_stages_ = options.stages == nullptr ||
-                         typeid(*options.stages) == typeid(fn::Stages);
     e->lazy_rollback_ = e->default_stages_;
     if (e->halo_mtp_ && e->default_stages_ && model.has_mtp() &&
         c.vocab_size == 248320) {
@@ -1065,7 +1085,8 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
       const auto& fc = model.mtp().nextn_fc_embedding;
       if (fc.type == GgmlType::kQ8_0 && !fc.format_state && fc.rows == hidden &&
           fc.cols == hidden) {
-        e->mtp_embeddings_ = f32(e->mtp_embedding_ids_.size() * hidden);
+        e->mtp_embeddings_ = Alloc<float>(
+            e->allocations_, e->mtp_embedding_ids_.size() * hidden, error_msg);
         if (!e->mtp_embeddings_)
           return nullptr;
       }
@@ -1115,6 +1136,9 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   // the shared-expert overlap; where those cost more than the overlap saves
   // (issue #1107), the prefetch would too.
   e->decode_prefetch_ = e->decode_overlap_;
+  // Strix Point has no cache behind L2 to read a step's weights into.
+  e->reads_steps_ =
+      e->decode_prefetch_ && e->halo_wave32_ && StepReaderCovers(model);
   return e;
 }
 
@@ -1418,8 +1442,6 @@ bool Executor::CalibrateDecodeOverlap(std::string* error_msg) {
         // every layer converts its input instead of reusing the previous
         // layer's copy of the same s_.mixed.
         DropReadyQ8();
-        q8t_src_ = nullptr;
-        half_src_ = nullptr;
         if (!Moe(l, s_.mixed, s_.block_out, 1, error_msg))
           return false;
       }
@@ -1511,7 +1533,7 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
   s->control_ = state.data<Session::Control>(layout.control);
   if (layout.lora_scratch)
     s->lora_scratch_ = {state.data<float>(*layout.lora_scratch),
-                        hip::kLoraScratchFloats};
+                        kPackedLoraFloats};
   if (layout.mtp) {
     const auto& ids = *layout.mtp;
     s->mtp_.target_hidden = state.data<float>(layout.mtp_target_hidden);
@@ -1687,30 +1709,60 @@ DeviceTensor Executor::DraftTable(const Session& session) const noexcept {
   // Other rows than the source's: never its 12.25-bit copy.
   table.c12 = nullptr;
   table.c12_side = nullptr;
+  table.c11 = {};
   return table;
 }
 
+bool Executor::SketchedExtension(const Session& session) const noexcept {
+  return model_->draft_extension().sketch.codes != nullptr &&
+         session.mtp_.draft_table_rows > model_->draft_table_rows();
+}
+
 bool Executor::DraftTableLogits(const Session& session, const float* x,
-                                float* logits, std::string* error_msg) const {
+                                float* logits, std::uint32_t* sketch_max,
+                                std::string* error_msg) const {
   if (!Dense(DraftTable(session), x, logits, 1, error_msg))
     return false;
   MaskDraftLogits(logits, session.mtp_.draft_ids, model_->draft_table_rows(),
                   stream_);
   const auto& extension = model_->draft_extension();
-  float* out = logits + model_->draft_table_rows();
+  const bool sketched = SketchedExtension(session);
+  std::uint32_t done = model_->draft_table_rows();
   return ForEachExtensionRun(
       extension.offsets, session.mtp_.draft_extension,
       [&](std::uint32_t first, std::uint32_t count) {
+        float* out = logits + done;
+        done += count;
+        auto* q4k = extension.rows + std::size_t{first} * extension.row_bytes;
+        if (sketched) {
+          // As the prefix (DraftLogits), with the largest sketch logit of
+          // both: most of these rows lie far below it.
+          const auto& sketch = extension.sketch;
+          const std::uint32_t cols = model_->draft_output().cols;
+          const std::size_t group = std::size_t{first} * (cols / 32);
+          Q8Input q;
+          if (!Quantize(x, 1, cols, &q, error_msg))
+            return false;
+          if (qwen4exp_mmq_q4_K_sketch_vec_preq(
+                  static_cast<const DraftSketchGroup*>(sketch.codes) + group,
+                  static_cast<const std::uint8_t*>(sketch.scales) + group,
+                  sketch.row_scales + first, q4k, q.data, out,
+                  model_->draft_sketch().counters, static_cast<int>(count),
+                  static_cast<int>(cols), kDraftSketchMargin, stream_,
+                  sketch_max, done < session.mtp_.draft_table_rows) != 0) {
+            AssignError(error_msg, "draft extension sketch failed");
+            return false;
+          }
+          return true;
+        }
         DeviceTensor rows = model_->draft_source();
-        rows.data = extension.rows + std::size_t{first} * extension.row_bytes;
+        rows.data = q4k;
         rows.type = extension.type;
         rows.rows = count;
         rows.c12 = nullptr;
         rows.c12_side = nullptr;
-        if (!Dense(rows, x, out, 1, error_msg))
-          return false;
-        out += count;
-        return true;
+        rows.c11 = {};
+        return Dense(rows, x, out, 1, error_msg);
       });
 }
 
@@ -1732,19 +1784,21 @@ bool Executor::DraftLogits(const Session& session, const float* x,
     if (qwen4exp_mmq_q4_K_sketch_vec_preq(
             sketch.codes, sketch.scales, sketch.row_scales, prefix.data, q.data,
             logits, sketch.counters, static_cast<int>(prefix.rows),
-            static_cast<int>(prefix.cols), kDraftSketchMargin, stream_) != 0) {
+            static_cast<int>(prefix.cols), kDraftSketchMargin, stream_,
+            sketch.counters, SketchedExtension(session)) != 0) {
       AssignError(error_msg, "Q4_K draft head sketch failed");
       return false;
     }
   } else if (!Dense(prefix, x, logits, 1, error_msg)) {
     return false;
   }
-  return DraftTableLogits(session, x, logits + prefix.rows, error_msg);
+  return DraftTableLogits(session, x, logits + prefix.rows, sketch.counters,
+                          error_msg);
 }
 
 bool Executor::DraftSketchLogits(const float* x, std::uint32_t rows,
-                                 float* logits, bool* sketched,
-                                 std::string* error_msg) const {
+                                 float* logits, std::uint32_t keep_max,
+                                 bool* sketched, std::string* error_msg) const {
   *sketched = false;
   const auto& prefix = model_->draft_output();
   const auto& sketch = model_->draft_sketch();
@@ -1760,7 +1814,8 @@ bool Executor::DraftSketchLogits(const float* x, std::uint32_t rows,
           sketch.codes, sketch.scales, sketch.row_scales, prefix.data, q.data,
           logits, sketch.counters, static_cast<int>(prefix.rows),
           static_cast<int>(rows), static_cast<int>(prefix.cols),
-          static_cast<int>(prefix.rows), kDraftSketchMargin, stream_) != 0) {
+          static_cast<int>(prefix.rows), kDraftSketchMargin, stream_,
+          keep_max) != 0) {
     AssignError(error_msg, "Q4_K draft head sketch failed");
     return false;
   }
@@ -1857,7 +1912,7 @@ bool Executor::UploadRollbackTable(Session& session,
                               table.size() * sizeof(RollbackRows),
                               hipMemcpyHostToDevice, stream_),
                "rollback table", error_msg) &&
-         Check(hipStreamSynchronize(stream_), "rollback table", error_msg);
+         Check(Synchronize(stream_), "rollback table", error_msg);
 }
 
 std::size_t Executor::WideSegmentFloats() const {
@@ -2030,7 +2085,7 @@ Executor::SessionStateLayout Executor::DeclareSessionState(
                                      c.HcDim() * sizeof(float));
   layout.control = state.Fixed(sizeof(Session::Control));
   if (options_.text_lora)
-    layout.lora_scratch = state.Fixed(hip::kLoraScratchBytes);
+    layout.lora_scratch = state.Fixed(kPackedLoraFloats * sizeof(float));
   if (mode == core::SessionMode::kSpeculative) {
     if (halo_mtp_ && default_stages_ && has_mtp() &&
         model_->tp_world_size() == 1 && c.vocab_size == 248320) {
@@ -2105,10 +2160,25 @@ std::size_t Executor::DeferredScratchBytes() const {
   const auto& c = config();
   const auto& heads = model_->trunk_heads();
   std::size_t bytes = batch_logits_ == nullptr
-                          ? std::size_t{8} *
-                                std::min(8U, options_.max_speculative) *
-                                c.vocab_size * sizeof(float)
+                          ? BatchLogitRows() * c.vocab_size * sizeof(float)
                           : 0;
+  // These lazy batch allocations share the admission budget on the APU.
+  if (!hook_park_)
+    bytes += HookParkBytes();
+  if (!batch_controls_)
+    bytes += kDecodeSessions * sizeof(Session::Control);
+  if (!batch_steer_scales_host_)
+    bytes += kDecodeBatchRows * sizeof(float);
+  if (!batch_steer_scales_)
+    bytes += kDecodeBatchRows * sizeof(float);
+  if (has_mtp() && !batch_candidates_host_)
+    bytes += kDecodeSessions * sizeof(MtpCandidateLogits);
+  if (!batch_gdn_host_ && c.ssm_head_dim == 128 && c.ssm_conv_kernel == 4)
+    bytes += std::size_t{c.num_layers} * kDecodeSessions * sizeof(GdnBatchItem);
+  if (!attn_batch_table_ && default_stages_ && c.compress_ratio != 0) {
+    const auto size = BatchAttentionSize();
+    bytes += 2 * size.table + size.partials + size.lists + size.counts;
+  }
   const auto linear = c.num_layers - c.num_layers / c.full_attention_interval;
   const auto conv =
       std::size_t{c.ssm_conv_kernel - 1} * heads.SsmConvChannels();
@@ -2147,6 +2217,10 @@ void Executor::DropReadyQ8() const {
   xn_q8_ready_ = {};
   mixed_q8_ready_ = {};
   pending_combine_ = {};  // a cancelled pass may have left one
+  // Scratch rows are reused: the draft embeddings share the mixed row's buffer,
+  // so a wide pass would otherwise read the previous pass's activations.
+  q8t_src_ = nullptr;
+  half_src_ = nullptr;
 }
 
 bool Executor::Quantize(const float* x, std::uint32_t n_tokens, std::uint32_t k,
@@ -2231,8 +2305,7 @@ bool Executor::SetYarnFactor(Session& s, float factor, std::string* error_msg) {
     RerotateKeys(s.mtp_.block_k, s.mtp_.block_k, 0, s.mtp_.blocks, 1,
                  c.indexer_head_dim, c.rotary_dim, c.compress_ratio,
                  c.rope_theta, mtp_rope, from, to, stream_);
-  if (hipStreamSynchronize(stream_) != hipSuccess ||
-      hipGetLastError() != hipSuccess) {
+  if (Synchronize(stream_) != hipSuccess || hipGetLastError() != hipSuccess) {
     AssignError(error_msg, "dynamic YaRN re-rotation failed");
     return false;
   }

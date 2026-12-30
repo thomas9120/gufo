@@ -21,6 +21,7 @@
 #include "src/families/qwen/draft_vocab/draft_vocab.hpp"
 #include "src/families/qwen/qwen4exp_engine/dflash2.hpp"
 #include "src/families/qwen/qwen4exp_engine/dflash2_policy.hpp"
+#include "src/families/qwen/qwen4exp_engine/hidden_rows.hpp"
 #include "src/families/qwen/qwen4exp_engine/mask_builder.hpp"
 #include "src/families/qwen/qwen4exp_engine/mtp_policy.hpp"
 #include "src/families/qwen/qwen4exp_engine/screened_row.hpp"
@@ -83,6 +84,18 @@ struct ModelOptions {
   /// Fixed serving capacity used by the calibrated MTP cost model. Keeping
   /// it independent of scheduler timing preserves seeded request replay.
   std::uint32_t decode_concurrency = 1;
+  /// Sessions the server will create, for the announced memory need only.
+  std::uint32_t sessions = 1;
+  /// Whether the server registers adapters once the model is loaded, which
+  /// the announced memory need does not count.
+  bool adapters = false;
+  /// Device memory the caller allocates beside this model, for the announced
+  /// memory need only.
+  std::uint64_t companion_bytes = 0;
+  /// Further sessions the caller creates for shared passes when `CanPack()`,
+  /// and their context, for the announced memory need only.
+  std::uint32_t pack_sessions = 0;
+  std::uint32_t pack_context = 0;
   /// Static YaRN scaling, derived by the caller (serve, bench) from the
   /// requested context via `RopeScalingForContext`. Empty leaves the
   /// artifact's own setting, which is always off: no GGUF metadata key sets
@@ -182,6 +195,9 @@ public:
   /// as Q8_0 (see `ExpandedQ8_0Tensors`). The official MTP sidecar ships its
   /// inject as Q8_0, so the draft block is not counted.
   [[nodiscard]] std::size_t ExpandedQ8_0Tensors() const noexcept;
+  [[nodiscard]] std::uint32_t MaxBatchWidth() const noexcept {
+    return DecodeSessionLimit(traits().geometry(), HasDflash2());
+  }
   [[nodiscard]] std::uint32_t DecodeConcurrency() const noexcept {
     return options_.decode_concurrency;
   }
@@ -220,6 +236,15 @@ public:
   /// Worst-case private device state, including the configured rollback cap.
   [[nodiscard]] std::size_t SessionBytes(core::SessionMode mode,
                                          std::uint32_t context) const;
+  /// What the load allocated, in the terms of ext::MemoryNeed: the trunk's
+  /// and the draft model's weights, and the executor's buffers with the share
+  /// of the GPU runtime. `host` leaves out the sessions' pinned memory.
+  struct AllocatedBytes {
+    std::uint64_t weights{0};
+    std::uint64_t buffers{0};
+    std::uint64_t host{0};
+  };
+  [[nodiscard]] AllocatedBytes Allocated() const noexcept;
   /// The part of SessionBytes() a session maps only as it writes it (K/V
   /// regions); zero without demand mapping.
   [[nodiscard]] std::size_t DemandMappedBytes(core::SessionMode mode,
@@ -235,6 +260,8 @@ public:
   /// and calls `yield` between them, where other sessions may decode. One
   /// group, or an empty `yield`, restores unsplit passes.
   void SetPrefillYield(std::size_t groups, std::function<void()> yield) const;
+  /// Whether Session::EncodePack can run prompts of this model together.
+  [[nodiscard]] bool CanPack() const;
   [[nodiscard]] const std::shared_ptr<qwen::vision::Encoder>& VisionEncoder()
       const noexcept {
     return vision_;
@@ -248,6 +275,8 @@ private:
   std::unique_ptr<ext::qwen::qwen4exp::WeightSource> source_;
   /// Outlives executor_, which calls it.
   std::unique_ptr<ext::qwen::qwen4exp::Stages> stages_;
+  /// Stages::Hooks(), read once.
+  std::uint32_t stage_hooks_{0};
   /// Rows of a narrow prompt pass (WeightSource::PreferredPrefillChunk).
   std::uint32_t prefill_chunk_{0};
   std::unique_ptr<ModelWeights> weights_;
@@ -255,9 +284,28 @@ private:
   std::unique_ptr<Dflash2> dflash_;
   /// Opens the DFlash2 drafter at `path` over the trunk's embedding and head
   /// rows (dflash2_attach.cpp). Needs the device model and weight source;
-  /// `planar_head`: output() becomes planar (MakeHeadPlanar) after it.
+  /// `planar_head`: output() becomes planar (DeviceModel::PrepareHead) after
+  /// it.
   [[nodiscard]] bool OpenDflash2(const std::string& path, bool planar_head,
                                  std::string* error_msg);
+  /// The small draft vocabulary, chosen from the tokenizer before the upload:
+  /// what DeviceModel::SetDraftVocab takes, `used` when MTP drafts over it.
+  struct DraftVocabulary {
+    bool used{false};
+    std::vector<std::int32_t> specials;
+    std::vector<std::vector<std::int32_t>> groups;
+  };
+  [[nodiscard]] bool SelectDraftVocabulary(DraftVocabulary* vocabulary,
+                                           std::string* error_msg);
+  /// The options of this model's executor, but for the TP exchange.
+  struct ExecutorSetup;
+  [[nodiscard]] ExecutorSetup SetUpExecutor() const;
+  /// Bytes the images of one session may take; zero without an encoder.
+  [[nodiscard]] std::size_t VisionStateBytes(
+      std::uint32_t context) const noexcept;
+  /// Reports the memory this load will hold (ext::AnnounceNeed), counted on
+  /// `planned` before the upload makes its first allocation.
+  void Announce(rocm::DeviceModel& planned, const DraftVocabulary& vocab) const;
   std::unique_ptr<tokenization::QwenTokenizer> tokenizer_;
   std::int32_t think_end_token_{-1};
   // Per token: bit 0 line break, bit 1 blank (filled on first use).
@@ -359,6 +407,27 @@ public:
       std::span<const std::uint32_t> boundaries,
       std::vector<std::unique_ptr<SessionSnapshot>>* checkpoints,
       std::string* error_msg = nullptr, double* capture_ms = nullptr);
+  /// Runs `prompt` from position zero for its hidden states alone: `sink`
+  /// receives every row, in order, one call per pass, and no output head
+  /// runs. For autoregressive sessions on one host. It leaves the session
+  /// without a frontier: the next Sync starts over.
+  [[nodiscard]] bool Encode(std::span<const std::int32_t> prompt,
+                            const HiddenSink& sink,
+                            std::string* error_msg = nullptr);
+  struct EncodeItem {
+    Session* session;
+    std::span<const std::int32_t> prompt;
+    const HiddenSink* sink;
+    /// Why this prompt alone failed (cancelled, its image or its sink); empty
+    /// when it is done. Its sink may have run.
+    std::string error{};
+  };
+  /// Encode for several sessions of one model in one shared pass: up to eight
+  /// prompts of PrefillThroughCapacity() rows together, without adapters, on
+  /// a model that CanPack(). Every sink receives the bits Encode gives it,
+  /// also when another prompt fails. False when the whole pass failed.
+  [[nodiscard]] static bool EncodePack(std::span<EncodeItem> items,
+                                       std::string* error_msg = nullptr);
   [[nodiscard]] bool Evaluate(std::int32_t token,
                               std::string* error_msg = nullptr);
   /// Announces that the caller evaluates `token` next and selects from its
@@ -617,6 +686,11 @@ private:
   /// The greedy DFlash2 calibration and long-run rate of this session's
   /// target.
   [[nodiscard]] Dflash2Calibration& D2Calibration();
+  /// What the width rules take for a proposal: writes a value per draft to
+  /// `p` and returns the calibration that maps them to its chance to be
+  /// accepted.
+  [[nodiscard]] const Dflash2Calibration& D2Chances(
+      const Dflash2::Request& rq, std::array<float, Dflash2::kMaxDraft>& p);
   [[nodiscard]] Dflash2Calibration& D2ChainCalibration();
   [[nodiscard]] Dflash2Rate& D2Rate();
 
@@ -688,7 +762,7 @@ private:
   speculative::PromptLookup<> lookup_;
   /// The prompt's numbered lines (tool output such as `cat -n`) as an answer
   /// copying them writes them: without their line numbers, retokenized
-  /// (speculative::StripNumberedLines). Greedy copies also look here; a
+  /// (speculative::WithoutLineNumbers). Greedy copies also look here; a
   /// negative token separates blocks. Rebuilt from tokens_ when needed, so
   /// snapshots carry no state for it.
   speculative::PromptLookup<> view_lookup_;

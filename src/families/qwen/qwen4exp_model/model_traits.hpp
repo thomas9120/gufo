@@ -110,6 +110,12 @@ struct Dflash2PolicyTable {
   /// A session's width maximises its long-run rate (ChooseDflash2WidthAtRate)
   /// rather than each cycle's emitted tokens per cost (ChooseDflash2Width).
   bool long_run_rate = false;
+  /// A sampled draft's chance to be accepted, fitted to verified drafts: the
+  /// logistic function of these weights of 1, log p, log(1 - p), log of the
+  /// sum of c^2 and log of the largest c, p the drafter's top probability and c
+  /// its proposal after temperature, top-p and min-p. Without it, and under a
+  /// grammar, sampled_prior's calibration gives the chance.
+  std::optional<std::array<double, 5>> sampled_fit = std::nullopt;
 };
 
 /// The tags a model's disk-cache identity carries; part of the stored key,

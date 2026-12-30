@@ -31,8 +31,10 @@ Gufo reads WAV, FLAC, MP3, Ogg (Vorbis or Opus), WebM (Vorbis or Opus, as
 browsers record), M4A/MP4 (AAC, ALAC or Opus; Signal and iPhone voice
 notes are M4A) and raw AAC (ADTS) files, up to eight channels and 192 kHz, and
 converts them to 16 kHz mono. M4A plays its edit list, so the encoder's
-priming and padding are dropped as FFmpeg drops them. HE-AAC files decode
-their AAC-LC core only, and AAC with more than two channels isn't supported.
+priming and padding are dropped as FFmpeg drops them; where the edit list is
+longer than the audio, as in a clip cut with `ffmpeg -c copy`, the audio that
+is there is transcribed. HE-AAC files decode their AAC-LC core only, and AAC
+with more than two channels isn't supported.
 A recording can be up to 30 minutes long; the CLI also caps input
 at 256 MiB, and the server applies its request size limit.
 
@@ -91,10 +93,10 @@ flight and open live sessions. See [Metrics](../server/operations.md#prometheus-
 
 ## Performance
 
-As of December 24, 2026, on Strix Halo with Windows, a 10-second recording takes
-**0.2 s** once the model is loaded, about **49× real time**, and its first words
-arrive after **49 ms**. Eight such requests at once finish in 0.8 s, 2.0× faster
-than one after another. See the
+As of December 30, 2026, measured on Gorgon Halo with Linux, a 10-second recording
+takes **0.2 s** once the model is loaded, about **52× real time**, and its first
+words arrive after **49 ms**. Eight such requests at once finish in 0.8 s, 1.9×
+faster than one after another. See the
 [full benchmarks](https://gufo.blog/benchmarks/qwen3-asr).
 
 As of September 21, 2026, on a 15-second English recording, Gufo produces the
@@ -105,6 +107,7 @@ on other languages and on long recordings haven't been measured
 ## On the NPU
 
 `--npu` (on `gufo serve asr` and `gufo transcribe`) runs the model on the
-XDNA NPU with the GPU off: a 10-second recording takes about 1.3 s, instead
-of 0.2 s on the GPU. See the
+XDNA NPU and the CPU, with the GPU off. As of December 25, 2026, on Linux, a
+10-second recording takes about 0.31 s, instead of 0.21 s on the GPU, and its
+first text comes after 0.08 s. See the
 [NPU benchmarks](https://gufo.blog/benchmarks/qwen3-asr).

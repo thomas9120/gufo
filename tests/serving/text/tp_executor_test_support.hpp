@@ -6,6 +6,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -26,9 +27,10 @@
 #include <vector>
 
 #include "src/formats/json/cpp/json.hpp"
+#include "src/platform/crypto/sha256.hpp"
 #include "src/runtime/constraint/constraint_error.hpp"
+#include "src/runtime/lora/lora_leases.hpp"
 #include "src/serving/text/response_format.hpp"
-#include "src/serving/text/text_generation_scheduler.hpp"
 #include "src/serving/text/tp_bulk.hpp"
 #include "src/serving/text/tp_control.hpp"
 #include "src/serving/text/tp_executor.hpp"
@@ -36,6 +38,7 @@
 #include "tests/runtime/cache/fake_adapter.hpp"
 #include "tests/serving/text/fake_cache_resources.hpp"
 #include "tests/support/test_main.hpp"
+#include "tests/support/text/text_generation_scheduler.hpp"
 namespace {
 
 using gufo::server::ChatRequest;
@@ -134,6 +137,8 @@ struct ToyOptions {
   /// PlanPrefill reports `prefill_chunk` as the pass width, which
   /// PrefillPlanned applies.
   bool plan_prefill{false};
+  /// Capture checkpoints inside a prefill pass, on a pair too.
+  bool in_pass{false};
   /// Prefill continues a prompt exactly only from multiples of this.
   std::size_t prefill_alignment{1};
   /// Widest batched plan offered; one offers only serial steps. With `mtp`,
@@ -175,6 +180,11 @@ struct ToyOptions {
   /// Chats begin in reasoning, which kThinkClose ends, and take a reasoning
   /// budget.
   bool reasons{false};
+  /// Expose a ToyLoraCapability on TextLora().
+  bool lora{false};
+  /// Throw sampling::NonfiniteLogits when an adapted forward runs with
+  /// |scale| >= this threshold.
+  std::optional<float> nonfinite_lora_scale;
 };
 
 /// A toy "image": it shifts every logit of the sequence that sees it, and its
@@ -240,9 +250,14 @@ public:
   void SetCancellationCheck(const CancellationCheck&) override;
 
   std::vector<TextRunnerToken> tokens;
+  /// Boundaries the last PrefillKeeping kept.
+  std::vector<std::size_t> kept;
   bool has_logits{false};
   /// The bound context's shade, zero without one.
   std::uint8_t shade{0};
+  /// Installed LoRA effect, zero for stock.
+  int lora_shift{0};
+  float lora_scale{0.0F};
   std::size_t id() const { return id_; }
 
 private:
@@ -259,7 +274,8 @@ private:
 /// A deterministic model whose next token depends on the whole sequence, so
 /// any divergence between the ranks changes later tokens too.
 class ToyRunner final : public TextModelRunner,
-                        public gufo::ext::experimental::TpTextRunner {
+                        public gufo::ext::experimental::TpTextRunner,
+                        public gufo::ext::TextLoraCapability {
 public:
   explicit ToyRunner(ToyOptions options) : options_(options) {}
   DeviceProbeStatus probe_status{DeviceProbeStatus::kUsable};
@@ -287,6 +303,45 @@ public:
                                         logits.begin());
   }
   std::size_t cancellation_checks() const { return cancellation_checks_; }
+  struct ToyLoraHandle final : gufo::hip::DeviceLoraHandle {
+    int offset{0};
+  };
+  [[nodiscard]] gufo::ext::TextLoraCapability* TextLora() override {
+    return options_.lora ? this : nullptr;
+  }
+  gufo::ext::TextLoraRegistration Register(const std::string& path) override {
+    return MakeToyAdapter(path, gufo::ext::TextAdapterKind::kLora);
+  }
+  gufo::ext::TextLoraRegistration RegisterSteering(
+      const std::string& path, gufo::ext::TextAdapterKind kind) override {
+    return MakeToyAdapter(path, kind);
+  }
+  void Install(TextRunnerState& state,
+               std::shared_ptr<const gufo::ext::TextLoraSelection> selection)
+      const override {
+    auto& target = Toy(state);
+    int shift = 0;
+    float max_scale = 0.0F;
+    if (selection != nullptr) {
+      for (const auto& term : *selection) {
+        const auto* handle =
+            dynamic_cast<const ToyLoraHandle*>(term.handle.get());
+        Require(handle != nullptr, "toy LoRA handle expected");
+        shift +=
+            handle->offset * static_cast<int>(std::lround(term.scale * 100.0F));
+        max_scale = std::max(max_scale, std::abs(term.scale));
+      }
+    }
+    if (!target.tokens.empty() && shift != target.lora_shift) {
+      (void)target.adapter.Invalidate(target.slot);
+      target.tokens.clear();
+      target.has_logits = false;
+    }
+    target.lora_shift = shift;
+    target.lora_scale = max_scale;
+    Record("lora s" + std::to_string(target.id()) + " " +
+           std::to_string(shift));
+  }
   [[nodiscard]] std::string TpModelIdentity() const override { return "toy"; }
   /// Unlike the base runner, so that a wrapper that forgets it shows.
   bool EnforcesToolArguments(
@@ -312,7 +367,9 @@ public:
                           .batched_multi_token_decode_max_width =
                               options_.mtp ? options_.width : 0,
                           .prefix_reuse = options_.cache,
+                          .in_pass_checkpoint = options_.in_pass,
                           .prefill_alignment = options_.prefill_alignment,
+                          .max_in_pass_checkpoints = 4,
                       },
             .scheduling = {.pass_tokens = 512}};
   }
@@ -497,6 +554,54 @@ public:
       std::uint32_t plan) const override {
     return PrefillPass(state, prompt, offset, max_input_tokens, plan);
   }
+  [[nodiscard]] bool TpInPassCheckpoints() const override {
+    return options_.in_pass;
+  }
+  [[nodiscard]] std::optional<std::size_t> PrefillCheckpointBytes(
+      const TextRunnerState&, std::span<const TextRunnerToken> prompt,
+      std::size_t offset, std::size_t max_input_tokens,
+      std::size_t boundary) const override {
+    const auto end =
+        offset + std::min({max_input_tokens, prompt.size() - offset,
+                           options_.prefill_chunk});
+    return options_.in_pass && boundary > offset && boundary < end
+               ? std::optional<std::size_t>(0)
+               : std::nullopt;
+  }
+  [[nodiscard]] TextPrefillStep PrefillThrough(
+      TextRunnerState& state, std::span<const TextRunnerToken> prompt,
+      std::size_t offset, std::size_t max_input_tokens,
+      std::span<const std::size_t> boundaries,
+      const InPassConsumer& consume) const override {
+    const auto step =
+        PrefillKeeping(state, prompt, offset, max_input_tokens, boundaries);
+    for (std::size_t i = 0; i < boundaries.size(); ++i)
+      ReadPrefillCapture(state, i, [&] { consume(i); });
+    return step;
+  }
+  [[nodiscard]] TextPrefillStep PrefillKeeping(
+      TextRunnerState& state, std::span<const TextRunnerToken> prompt,
+      std::size_t offset, std::size_t max_input_tokens,
+      std::span<const std::size_t> boundaries) const override {
+    Toy(state).kept.assign(boundaries.begin(), boundaries.end());
+    for (const auto boundary : boundaries)
+      Record("keep " + std::to_string(boundary));
+    return PrefillPass(state, prompt, offset, max_input_tokens,
+                       options_.prefill_chunk);
+  }
+  /// Shows the slot as it was at the boundary, then as it is now again.
+  void ReadPrefillCapture(TextRunnerState& state, std::size_t index,
+                          const std::function<void()>& read) const override {
+    auto& toy = Toy(state);
+    const auto rows = std::span<const TextRunnerToken>(toy.tokens);
+    const auto show = [&](std::span<const TextRunnerToken> shown) {
+      (void)toy.adapter.FakeAdapter::Invalidate(toy.slot);
+      toy.adapter.Append(toy.slot, shown, shown);
+    };
+    show(rows.first(toy.kept.at(index)));
+    read();
+    show(rows);
+  }
   [[nodiscard]] TextPrefillStep PrefillPass(
       TextRunnerState& state, std::span<const TextRunnerToken> prompt,
       std::size_t offset, std::size_t max_input_tokens,
@@ -504,6 +609,10 @@ public:
     if (options_.prefill_hook)
       options_.prefill_hook();
     auto& toy = Toy(state);
+    if (options_.nonfinite_lora_scale &&
+        toy.lora_scale >= *options_.nonfinite_lora_scale) {
+      throw gufo::sampling::NonfiniteLogits("toy adapted logits nonfinite");
+    }
     if (offset != toy.tokens.size() || offset >= prompt.size()) {
       throw std::logic_error("toy prefill offset mismatch");
     }
@@ -527,7 +636,7 @@ public:
     if (options_.select_needs_logits && !toy.has_logits) {
       throw std::logic_error("toy state has no logits");
     }
-    const auto logits = Logits(toy.tokens, toy.shade);
+    const auto logits = Logits(toy.tokens, toy.shade, toy.lora_shift);
     const auto token = static_cast<TextRunnerToken>(sampler.Sample(logits));
     if (token == kEos) {
       return {.stop = true, .token = token};
@@ -541,6 +650,10 @@ public:
     if (options_.advance_hook)
       options_.advance_hook();
     auto& toy = Toy(state);
+    if (options_.nonfinite_lora_scale &&
+        toy.lora_scale >= *options_.nonfinite_lora_scale) {
+      throw gufo::sampling::NonfiniteLogits("toy adapted logits nonfinite");
+    }
     Append(toy, std::span(&token, 1));
     Record("advance s" + std::to_string(toy.id()) + " " +
            std::to_string(token));
@@ -636,6 +749,10 @@ private:
     if (options_.decode_hook)
       options_.decode_hook();
     auto& toy = Toy(state);
+    if (options_.nonfinite_lora_scale &&
+        toy.lora_scale >= *options_.nonfinite_lora_scale) {
+      throw gufo::sampling::NonfiniteLogits("toy adapted logits nonfinite");
+    }
     TextDecodeStep step;
     std::string produced;
     // Like Flash-Next: draw on a working copy, leave a deferred draw for the
@@ -643,7 +760,7 @@ private:
     gufo::sampling::SamplerState working = sampler;
     for (std::size_t i = 0; i < std::min(max_tokens, limit); ++i) {
       const auto token = static_cast<TextRunnerToken>(
-          working.Sample(Logits(toy.tokens, toy.shade)));
+          working.Sample(Logits(toy.tokens, toy.shade, toy.lora_shift)));
       if (token == kEos) {
         step.stop = true;
         break;
@@ -653,7 +770,8 @@ private:
       produced += " " + std::to_string(token);
     }
     if (!step.stop && sampler.config().uses_random_sampling()) {
-      working.DeferSample(working.Sample(Logits(toy.tokens, toy.shade)));
+      working.DeferSample(
+          working.Sample(Logits(toy.tokens, toy.shade, toy.lora_shift)));
       produced += " deferred";
     }
     sampler.CopyDrawStateFrom(working);
@@ -696,9 +814,42 @@ private:
     static std::unordered_map<std::uint64_t, std::vector<TextRunnerToken>> map;
     return map;
   }
+  static gufo::ext::TextLoraRegistration MakeToyAdapter(
+      const std::string& path, gufo::ext::TextAdapterKind kind) {
+    const auto slash = path.find_last_of("/\\");
+    const std::string_view base =
+        slash == std::string::npos ? std::string_view(path)
+                                   : std::string_view(path).substr(slash + 1);
+    gufo::crypto::Sha256Hasher hasher;
+    const std::string_view prefix =
+        kind == gufo::ext::TextAdapterKind::kLora ? "toy-lora:" : "toy-steer:";
+    hasher.Update(
+        {reinterpret_cast<const std::uint8_t*>(prefix.data()), prefix.size()});
+    hasher.Update(
+        {reinterpret_cast<const std::uint8_t*>(base.data()), base.size()});
+    const auto digest = hasher.Finish();
+    constexpr char kHex[] = "0123456789abcdef";
+    std::string fingerprint;
+    fingerprint.reserve(64);
+    for (const auto byte : digest) {
+      fingerprint.push_back(kHex[byte >> 4]);
+      fingerprint.push_back(kHex[byte & 0xf]);
+    }
+    auto handle = std::make_shared<ToyLoraHandle>();
+    handle->offset = static_cast<int>(digest[0] % 7) + 1;
+    const bool steering = kind != gufo::ext::TextAdapterKind::kLora;
+    return {.handle = std::move(handle),
+            .fingerprint = std::move(fingerprint),
+            .alpha = steering ? 0.0F : 4.0F,
+            .ranks = steering ? std::vector<std::uint32_t>{}
+                              : std::vector<std::uint32_t>{4},
+            .kind = kind};
+  }
   std::vector<float> Logits(const std::vector<TextRunnerToken>& tokens,
-                            std::uint8_t shade) const {
-    std::size_t sum = std::size_t{shade} * 5;
+                            std::uint8_t shade, int lora_shift = 0) const {
+    std::size_t sum = std::size_t{shade} * 5 +
+                      static_cast<std::size_t>(std::abs(lora_shift)) * 11 +
+                      (lora_shift < 0 ? 3U : 0U);
     for (const auto token : tokens) {
       sum += token;
     }
@@ -747,9 +898,21 @@ public:
   /// from rank 0's committed backing, as serving does.
   Pair(ToyOptions rank0_options, ToyOptions rank1_options,
        std::size_t sessions = 1, std::filesystem::path disk = {},
-       std::uint64_t disk_bytes = 1U << 22, bool peer_budget = false)
+       std::uint64_t disk_bytes = 1U << 22, bool peer_budget = false,
+       gufo::ext::TextLoraOptions lora0 = {},
+       gufo::ext::TextLoraOptions lora1 = {},
+       std::shared_ptr<TpCallScope> scope0 = {},
+       std::shared_ptr<TpCallScope> scope1 = {})
       : inner0_(std::make_shared<ToyRunner>(rank0_options)),
         runner1_(std::make_shared<ToyRunner>(rank1_options)) {
+    if (!lora0.files.empty()) {
+      registry0_ =
+          std::make_shared<gufo::server::TextLoraRegistry>(*inner0_, lora0);
+    }
+    if (!lora1.files.empty()) {
+      registry1_ =
+          std::make_shared<gufo::server::TextLoraRegistry>(*runner1_, lora1);
+    }
     auto options = LinkOptions();
     std::string server_error;
     std::string client_error;
@@ -762,13 +925,25 @@ public:
     connector.join();
     Require(server_ != nullptr && client_ != nullptr,
             "channel pair: " + server_error + client_error);
-    const TpControlConfig rank0{
+    TpControlConfig rank0{
         .rank = 0,
         .world_size = 2,
         .max_context = 256,
-        .sessions = static_cast<std::uint32_t>(sessions)};
+        .sessions = static_cast<std::uint32_t>(sessions),
+        .lora_count = registry0_ != nullptr
+                          ? static_cast<std::uint32_t>(registry0_->size())
+                          : 0,
+        .lora_identity = registry0_ != nullptr ? registry0_->StartupIdentity()
+                                               : std::array<std::uint8_t, 32>{},
+    };
     TpControlConfig rank1 = rank0;
     rank1.rank = 1;
+    rank1.lora_count = registry1_ != nullptr
+                           ? static_cast<std::uint32_t>(registry1_->size())
+                           : 0;
+    rank1.lora_identity = registry1_ != nullptr
+                              ? registry1_->StartupIdentity()
+                              : std::array<std::uint8_t, 32>{};
     bool server_ok = false;
     bool client_ok = false;
     std::thread handshake(
@@ -793,15 +968,16 @@ public:
     }
     // With a peer budget, rank 1 waits for rank 0's cache, as on two hosts.
     std::thread executor_load([&] {
-      executor_ = std::make_unique<TpExecutor>(runner1_, sessions, bulk1,
-                                               nullptr, std::move(store),
-                                               LoadReadAhead(), peer_budget);
+      executor_ = std::make_unique<TpExecutor>(
+          runner1_, sessions, bulk1, std::move(scope1), std::move(store),
+          LoadReadAhead(), peer_budget,
+          gufo::server::TpLinkOptions{}.load_timeout, registry1_);
     });
     if (!peer_budget) {
       executor_load.join();
     }
-    mirrored_ =
-        std::make_shared<TpMirroredRunner>(inner0_, sink_, bulk0, options);
+    mirrored_ = std::make_shared<TpMirroredRunner>(inner0_, sink_, bulk0,
+                                                   options, std::move(scope0));
     std::optional<gufo::server::TextRunnerDiskCacheOptions> disk_options;
     if (!disk.empty()) {
       disk_options = gufo::server::TextRunnerDiskCacheOptions{
@@ -820,6 +996,7 @@ public:
         gufo::server::TextRunnerRamCacheOptions{}, std::move(limit));
     if (peer_budget) {
       mirrored_->SendCacheBudget();
+      mirrored_->AwaitPeer(options.load_timeout);
       executor_load.join();
     }
     scheduler_ = std::make_shared<TextGenerationScheduler>(pool_);
@@ -871,12 +1048,14 @@ public:
     return runner1_->CommittedBacking();
   }
   /// Waits until rank 1's store, with every write and unlink done, is as
-  /// `done` asks: rank 0's notices arrive asynchronously.
+  /// `done` asks: rank 0's notices arrive asynchronously. They follow a
+  /// syncfs, which waits for everything the host has yet to write: over 10 s
+  /// on a CI runner that has just built the tree.
   void WaitForPeerStore(
       const std::function<bool(const gufo::cache::TpPeerStore::Stats&)>& done,
       const std::string& what) {
     const auto deadline =
-        std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        std::chrono::steady_clock::now() + std::chrono::seconds(40);
     while (std::chrono::steady_clock::now() < deadline) {
       if (executor_->FlushPeerStore(std::chrono::seconds(1)) &&
           done(PeerStore())) {
@@ -905,10 +1084,12 @@ public:
       TextGenerationScheduler::CancellationCheck is_cancelled = {},
       bool reuse = false, std::size_t prefix = 0,
       const std::function<void()>& submitted = {},
-      std::shared_ptr<const gufo::server::TextPromptContext> images = {}) {
+      std::shared_ptr<const gufo::server::TextPromptContext> images = {},
+      std::span<const gufo::ext::TextLoraScale> lora_scales = {}) {
     return Close(RunOpen(std::move(prompt), max_tokens, std::move(sampling),
                          std::move(stop_sequences), std::move(is_cancelled),
-                         reuse, prefix, submitted, std::move(images)));
+                         reuse, prefix, submitted, std::move(images),
+                         lora_scales));
   }
 
   /// Runs a request on rank 0 without ending it, as when the next request
@@ -920,12 +1101,22 @@ public:
       TextGenerationScheduler::CancellationCheck is_cancelled = {},
       bool reuse = false, std::size_t prefix = 0,
       const std::function<void()>& submitted = {},
-      std::shared_ptr<const gufo::server::TextPromptContext> images = {}) {
+      std::shared_ptr<const gufo::server::TextPromptContext> images = {},
+      std::span<const gufo::ext::TextLoraScale> lora_scales = {}) {
     const auto sequence = next_sequence_.fetch_add(1);
     TpControlCommand begin{.sequence = sequence,
                            .max_tokens = static_cast<std::uint32_t>(max_tokens),
                            .client_id = "executor-test",
                            .sampling = sampling};
+    TextRequestMetadata metadata;
+    if (registry0_ != nullptr) {
+      metadata.lora = registry0_->Admit(lora_scales);
+      if (metadata.lora != nullptr) {
+        begin.lora = metadata.lora->scales;
+      }
+    } else if (!lora_scales.empty()) {
+      begin.lora.assign(lora_scales.begin(), lora_scales.end());
+    }
     if (images != nullptr) {
       begin.prompt_context = mirrored_->EncodePromptContext(*images);
     }
@@ -936,8 +1127,7 @@ public:
     Require(broker_->RegisterPendingResponse(sequence, &error),
             "register: " + error);
     Require(server_->SendCommand(begin, &error), "begin: " + error);
-    mirrored_->BeginRequest(sequence);
-    TextRequestMetadata metadata;
+    mirrored_->BeginRequest(sequence, false, !begin.lora.empty());
     metadata.prompt_context =
         std::make_shared<TpRequestContext>(sequence, std::move(images));
     metadata.cache_prompt = reuse;
@@ -1022,6 +1212,7 @@ public:
 
   const ToyRunner& rank0() const { return *inner0_; }
   const ToyRunner& rank1() const { return *runner1_; }
+  gufo::server::TextLoraRegistry* registry0() { return registry0_.get(); }
 
 private:
   void Work() {
@@ -1047,6 +1238,8 @@ private:
 
   std::shared_ptr<ToyRunner> inner0_;
   std::shared_ptr<ToyRunner> runner1_;
+  std::shared_ptr<gufo::server::TextLoraRegistry> registry0_;
+  std::shared_ptr<const gufo::server::TextLoraRegistry> registry1_;
   std::shared_ptr<TpControlChannel> server_;
   std::shared_ptr<TpControlChannel> client_;
   std::shared_ptr<gufo::server::TpResponseBroker> broker_;

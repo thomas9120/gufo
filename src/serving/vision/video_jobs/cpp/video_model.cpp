@@ -3,10 +3,12 @@
 #include <cstddef>
 #include <exception>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include "src/platform/crypto/sha256.hpp"
 #include "src/runtime/logging/logging.hpp"
@@ -59,9 +61,39 @@ std::filesystem::path PathOf(GufoVideoJobsBytes bytes) {
       reinterpret_cast<const char8_t*>(text.data()), text.size()));
 }
 
+std::vector<std::filesystem::path> PathsOf(const GufoVideoJobsBytes* paths,
+                                           std::size_t count) {
+  std::vector<std::filesystem::path> list;
+  list.reserve(count);
+  for (std::size_t index = 0; index < count; ++index)
+    list.push_back(PathOf(paths[index]));
+  return list;
+}
+
 void Write(GufoVideoJobsBytesFn write, void* context, std::string_view text) {
   write(context, reinterpret_cast<const std::uint8_t*>(text.data()),
         text.size());
+}
+
+/// The length of a job that names none: that of its references' sound.
+bool FollowSound(const ext::VideoProvider& provider,
+                 const std::vector<std::filesystem::path>& references,
+                 std::string* seconds, int* frames, std::string* error) {
+  std::optional<std::string> length = std::string();
+  if (provider.reference_seconds && provider.resolve_duration_frames)
+    length = provider.reference_seconds(references, error);
+  if (!length)
+    return false;
+  if (length->empty()) {
+    *error = "'seconds' is required unless exactly one reference has sound";
+    return false;
+  }
+  const auto resolved = provider.resolve_duration_frames(*length, error);
+  if (!resolved)
+    return false;
+  *seconds = std::move(*length);
+  *frames = *resolved;
+  return true;
 }
 
 bool ParametersJson(void* /*context*/, void* opaque, GufoVideoJobsBytesFn write,
@@ -113,28 +145,33 @@ void Log(void* /*context*/, GufoVideoJobLogLevel level,
   }
 }
 
-/// The provider's runner; an empty one, with which every job fails, without.
-VideoModel::Runner CreateRunner(const std::filesystem::path& model_root) {
+/// The provider's runner; none, with which every job fails, without.
+std::shared_ptr<ext::VideoRunner> CreateRunner(
+    const std::filesystem::path& model_root) {
   const auto* provider = ext::FindVideoProvider("minimax-h3");
   if (provider == nullptr || !provider->create)
-    return {};
+    return nullptr;
   std::string error;
-  const std::shared_ptr<ext::VideoRunner> runner =
-      provider->create(model_root.string(), &error);
+  return provider->create(model_root.string(), &error);
+}
+
+VideoModel::Runner RunnerCall(std::shared_ptr<ext::VideoRunner> runner) {
   if (!runner)
     return {};
-  return [runner](const ext::VideoRequest& request,
-                  const ext::CancellationCheck& check,
-                  ext::VideoProgress progress, void* progress_opaque,
-                  ext::VideoTelemetry* telemetry, std::string* message) {
-    return runner->Generate(request, check, progress, progress_opaque,
-                            telemetry, message);
-  };
+  return
+      [runner = std::move(runner)](
+          const ext::VideoRequest& request, const ext::CancellationCheck& check,
+          ext::VideoProgress progress, void* progress_opaque,
+          ext::VideoTelemetry* telemetry, std::string* message) {
+        return runner->Generate(request, check, progress, progress_opaque,
+                                telemetry, message);
+      };
 }
 
 /// Why this build cannot run the model; empty when it can.
 std::string Refusal([[maybe_unused]] const std::filesystem::path& model_root,
-                    const std::filesystem::path& source_manifest) {
+                    const std::filesystem::path& source_manifest,
+                    [[maybe_unused]] const std::vector<ext::VideoLora>& loras) {
   if (source_manifest.empty())
     return "invalid MiniMax H3 video job configuration";
 #if !defined(ENGINE_ENABLE_HIP)
@@ -143,22 +180,32 @@ std::string Refusal([[maybe_unused]] const std::filesystem::path& model_root,
 #else
   const auto* provider = ext::FindVideoProvider("minimax-h3");
   std::string error;
-  if (provider != nullptr &&
-      (!provider->resolve ||
-       provider->resolve(model_root.string(), source_manifest.string(),
-                         &error)))
+  if (provider == nullptr ||
+      (provider->resolve &&
+       !provider->resolve(model_root.string(), source_manifest.string(),
+                          &error)))
+    return error.empty() ? "MiniMax H3 model not resolved" : error;
+  if (loras.empty())
     return {};
-  return error.empty() ? "MiniMax H3 model not resolved" : error;
+  if (!provider->check_loras)
+    return "the video model does not support LoRAs";
+  if (!provider->check_loras(loras, &error))
+    return error.empty() ? "the LoRAs cannot be applied" : error;
+  return {};
 #endif
 }
 
 }  // namespace
 
 VideoModel::VideoModel(std::filesystem::path model_root,
-                       std::filesystem::path source_manifest, Runner runner)
+                       std::filesystem::path source_manifest, Runner runner,
+                       std::function<bool()> lost,
+                       std::vector<ext::VideoLora> loras)
     : model_root_(std::move(model_root)),
       source_manifest_(std::move(source_manifest)),
-      runner_(std::move(runner)) {}
+      runner_(std::move(runner)),
+      lost_(std::move(lost)),
+      loras_(std::move(loras)) {}
 
 GufoVideoJobsHost VideoModel::calls() {
   return {
@@ -167,10 +214,54 @@ GufoVideoJobsHost VideoModel::calls() {
       .now = nullptr,
       .new_id = nullptr,
       .parameters_json = ParametersJson,
+      .check_references = CheckReferences,
       .generate = Generate,
+      .device_lost = [](void* context) noexcept -> bool {
+        try {
+          const auto& lost = static_cast<const VideoModel*>(context)->lost_;
+          return lost && lost();
+        } catch (...) {
+          return false;
+        }
+      },
       .release = Release,
       .log = Log,
   };
+}
+
+int VideoModel::CheckReferences(void* context, void* payload,
+                                const GufoVideoJobsBytes* paths,
+                                std::size_t count, GufoVideoJobsBytesFn seconds,
+                                void* seconds_ctx, GufoVideoJobsBytesFn message,
+                                void* message_ctx) noexcept {
+  try {
+    const auto& self = *static_cast<const VideoModel*>(context);
+    auto& job = *static_cast<VideoPayload*>(payload);
+    const auto* provider = ext::FindVideoProvider("minimax-h3");
+    std::string error = "the video model does not support references";
+    if (provider != nullptr && provider->check_references != nullptr) {
+      ext::VideoRequest request;
+      request.model_root = self.model_root_;
+      request.source_manifest = self.source_manifest_;
+      request.reference_paths = PathsOf(paths, count);
+      error.clear();
+      std::string length;
+      if (seconds == nullptr ||
+          FollowSound(*provider, request.reference_paths, &length,
+                      &job.parameters.frames, &error)) {
+        request.parameters = job.parameters;
+        if (provider->check_references(request, &error)) {
+          if (seconds != nullptr)
+            Write(seconds, seconds_ctx, length);
+          return 1;
+        }
+      }
+    }
+    Write(message, message_ctx, error);
+    return 0;
+  } catch (...) {
+    return -1;
+  }
 }
 
 bool VideoModel::Generate(void* context, void* opaque,
@@ -192,6 +283,9 @@ bool VideoModel::Generate(void* context, void* opaque,
         .parameters = job.parameters,
         .first_frame_path = PathOf(generation->first_frame_path),
         .last_frame_path = PathOf(generation->last_frame_path),
+        .reference_paths =
+            PathsOf(generation->reference_paths, generation->reference_count),
+        .loras = self.loras_,
     };
     WipeString(&job.prompt);
     ext::VideoTelemetry telemetry;
@@ -223,6 +317,9 @@ bool VideoModel::Generate(void* context, void* opaque,
         Logger::Error("video", "event=telemetry_failed");
       }
     } else {
+      if (self.lost_ && self.lost_() && !self.loss_logged_.exchange(true))
+        Logger::Error("video",
+                      "event=device_lost remedy=restart reason=" + error);
       Write(set_error, error_ctx, error);
     }
     return success;
@@ -243,11 +340,13 @@ GufoVideoHost VideoLaunch::host() {
             };
             try {
               auto& self = *static_cast<VideoLaunch*>(context);
+              const auto runner = CreateRunner(self.model_root_);
               auto model = std::make_shared<VideoModel>(
-                  self.model_root_, self.source_manifest_,
-                  CreateRunner(self.model_root_));
+                  self.model_root_, self.source_manifest_, RunnerCall(runner),
+                  [runner] { return runner && runner->DeviceLost(); },
+                  self.loras_);
               const auto refusal =
-                  Refusal(self.model_root_, self.source_manifest_);
+                  Refusal(self.model_root_, self.source_manifest_, self.loras_);
               *calls = model->calls();
               *self.model_ = std::move(model);
               if (refusal.empty())

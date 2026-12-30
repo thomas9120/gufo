@@ -25,7 +25,17 @@ namespace gufo::models::deepseek_v41_flash::lookup {
 /// their continuation at temperature and can displace useful neural drafts.
 /// Sampled requests index only their starting context: earlier parts of a
 /// freshly generated answer are especially poor sources for new prose/code.
-/// Greedy requests can also copy repetition within their current answer.
+/// Greedy requests can also copy repetition within their current answer, but
+/// beside a neural drafter a fresh copy from there needs the longer match too
+/// (Find's `own`): after 12 to 23 matching tokens, JSON and code continued as
+/// their own earlier text did for only 43 of 181 copied tokens, while returned
+/// files followed the prompt's text for all 252.
+///
+/// A loop is the exception: when the match reaches back at least as far as its
+/// source lies behind the context, the text has just repeated itself in full.
+/// The short match is enough then, and the copy continues round the loop
+/// (`Match::period`) instead of ending where the known text ends, which in a
+/// loop of two tokens is after one.
 ///
 /// Where the last verified copy left off, kResumeMinMatch tokens are
 /// enough: output that edits a line of the text it is copying rejoins it a
@@ -57,9 +67,21 @@ public:
   static constexpr std::size_t kResumeWindow = 512;
   static constexpr std::size_t kResumeBack = 8;
 
+  static constexpr std::size_t kNoResume =
+      std::numeric_limits<std::size_t>::max();
+
   struct Match {
     std::size_t start{0};   ///< committed index of the first proposal
     std::size_t length{0};  ///< matched context tokens (>= kKeyTokens)
+    /// In a loop, the distance from `start` to the context's end, else 0.
+    /// Proposal k is then the context's token at start + k % period.
+    std::size_t period{0};
+  };
+
+  /// How Find treats the current answer's own text.
+  struct Own {
+    std::size_t start{kNoResume};  ///< where the answer starts in `committed`
+    bool loops{false};             ///< recognise loops and copy round them
   };
 
   /// Copy state the index cannot rebuild from the tokens. Session snapshots
@@ -119,6 +141,9 @@ public:
     resume_ = 2 * accepted < proposed ? kNoResume : start + accepted;
   }
 
+  /// Leaves nothing to resume, whatever was copied before.
+  void ForgetCopy() { resume_ = kNoResume; }
+
   /// Indexes committed tokens appended since the last call. `committed`
   /// must extend what was indexed before (Clear() after anything else).
   /// A shorter history, or one whose last indexed token changed, restarts
@@ -158,20 +183,26 @@ public:
   /// Best match for the context `committed` + `tail` among the indexed
   /// committed tokens, or a zero-length match. `tail` holds the uncommitted
   /// chain (anchor and drafts); `committed` must extend the indexed prefix.
+  /// Occurrences that continue at `own.start` or later, in the current answer,
+  /// need kSampledMinMatch tokens unless they resume a copy.
   /// With `agreed`, also reports how many tokens of the best match's
   /// continuation every competing occurrence (any other candidate matching
   /// at least half as long, gated or not) proposes too; without competitors
   /// that is the rest of the indexed source. Repeated syntax (a log line's
   /// timestamp, a declaration's type) matches several occurrences about as
   /// well, and their continuations show how much of the copy is ambiguous.
+  /// With `own.loops`, a match at least as long as its distance from the
+  /// context's end is a loop: it needs only `minimum` tokens in the current
+  /// answer too, sets `Match::period`, and `agreed` counts round the loop, up
+  /// to as many tokens as matched.
   [[nodiscard]] Match Find(std::span<const TokenId> committed,
                            std::span<const TokenId> tail,
                            std::size_t minimum = kMinMatch,
                            bool require_resume = false,
-                           std::size_t* agreed = nullptr) const {
+                           std::size_t* agreed = nullptr, Own own = {}) const {
     return Find(
         committed, tail, minimum, [](std::size_t) { return true; },
-        require_resume, agreed);
+        require_resume, agreed, own);
   }
 
   /// A backend may reject a source whose continuation crosses message framing.
@@ -183,7 +214,7 @@ public:
                            std::span<const TokenId> tail, std::size_t minimum,
                            AcceptSource accept_source,
                            bool require_resume = false,
-                           std::size_t* agreed = nullptr) const {
+                           std::size_t* agreed = nullptr, Own own = {}) const {
     const std::size_t context = committed.size() + tail.size();
     const std::size_t available =
         request_start_ == kNoResume
@@ -219,10 +250,14 @@ public:
       // Skipping a sampled neural proposal needs both an established copy
       // and a full match. The short resume gate only appends copies after
       // a neural proposal has already extended the context.
+      const bool loops = own.loops && length >= context - end;
+      const std::size_t fresh = end >= own.start && !loops
+                                    ? std::max(minimum, kSampledMinMatch)
+                                    : minimum;
       const bool allowed =
           require_resume
               ? resumes && length >= minimum
-              : length >= minimum || (resumes && length >= kResumeMinMatch);
+              : length >= fresh || (resumes && length >= kResumeMinMatch);
       if (end < prev_.size()) {
         candidates[candidate_count++] = {end, length};
         if (length > best.length && allowed && accept_source(end)) {
@@ -231,8 +266,13 @@ public:
       }
       end = prev_[end];
     }
+    const std::size_t distance = context - best.start;
+    const bool loop = own.loops && best.length >= distance;
+    if (loop) {
+      best.period = distance;
+    }
     if (agreed != nullptr && best.length != 0) {
-      std::size_t same = prev_.size() - best.start;
+      std::size_t same = loop ? best.length : prev_.size() - best.start;
       for (std::size_t i = 0; i < candidate_count; ++i) {
         const Match& other = candidates[i];
         if (other.start == best.start || 2 * other.length < best.length) {
@@ -240,10 +280,15 @@ public:
         }
         std::size_t k = 0;
         while (k < same && other.start + k < prev_.size() &&
-               committed[other.start + k] == committed[best.start + k]) {
+               committed[other.start + k] ==
+                   at(best.start + (loop ? k % distance : k))) {
           ++k;
         }
-        same = k;
+        // In a loop, an occurrence that agrees up to the end of the known
+        // text does not end the copy there.
+        if (!loop || other.start + k < prev_.size()) {
+          same = k;
+        }
       }
       *agreed = same;
     }
@@ -259,9 +304,6 @@ private:
 
   static constexpr std::uint32_t kNone =
       std::numeric_limits<std::uint32_t>::max();
-  static constexpr std::size_t kNoResume =
-      std::numeric_limits<std::size_t>::max();
-
   /// Key -> end of its most recent occurrence: open addressing with linear
   /// probing, at most half full. Clear() keeps the capacity, so a session
   /// re-indexing after a restore allocates nothing.

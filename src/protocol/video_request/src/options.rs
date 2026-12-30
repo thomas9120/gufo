@@ -31,7 +31,27 @@ fn text(value: &Value) -> Option<&[u8]> {
 }
 
 fn known((key, _): &(String, Value)) -> bool {
-    matches!(key.as_str(), "preset" | "seed" | "frames" | "output_format" | "selected_frame")
+    matches!(
+        key.as_str(),
+        "preset"
+            | "seed"
+            | "frames"
+            | "output_format"
+            | "selected_frame"
+            | "steps"
+            | "aspect_ratio"
+    )
+}
+
+/// Whether `text` is a ratio of whole numbers, "16:9", from 1:4 to 4:1.
+fn is_aspect_ratio(text: &[u8]) -> bool {
+    let side = |digits: &str| {
+        let plain = !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit());
+        digits.parse::<u16>().ok().filter(|&side| plain && side > 0).map(u32::from)
+    };
+    let sides = std::str::from_utf8(text).ok().and_then(|text| text.split_once(':'));
+    let sides = sides.and_then(|(width, height)| side(width).zip(side(height)));
+    sides.is_some_and(|(width, height)| width <= 4 * height && height <= 4 * width)
 }
 
 /// Reads `gufo` into `out`, which holds the defaults, then checks that an
@@ -67,6 +87,16 @@ pub fn read<'a>(
     if let Some(selected) = gufo.get("selected_frame") {
         let message = "'gufo.selected_frame' must be a non-negative integer";
         out.selected_frame = Some(or(json_frame(selected), "invalid_selected_frame", message)?);
+    }
+    if let Some(steps) = gufo.get("steps") {
+        let message = "'gufo.steps' must be an integer between 2 and 100";
+        let steps = json_frame(steps).filter(|steps| (2..=100).contains(steps));
+        out.steps = Some(or(steps, "invalid_steps", message)?);
+    }
+    if let Some(ratio) = gufo.get("aspect_ratio") {
+        let message = "'gufo.aspect_ratio' must be a ratio like '16:9', from 1:4 to 4:1";
+        let ratio = text(ratio).filter(|ratio| is_aspect_ratio(ratio));
+        out.aspect_ratio = or(ratio, "invalid_aspect_ratio", message)?;
     }
     let chosen = preset.and_then(Value::as_str).map(str::as_bytes);
     if model.is_some_and(|model| chosen.is_some_and(|chosen| chosen != model)) {

@@ -8,15 +8,19 @@ gufo_extension_target(
     denoiser.cpp
     dit.cpp
     generation.cpp
+    h3_lora.cpp
+    h3_references.cpp
     image_processor.cpp
     json.cpp
     media.cpp
     prompt_encoder.cpp
+    reference_conditioning.cpp
     runtime.cpp
     sampling.cpp
     tokenizer.cpp
     video_vae.cpp
     video_vae_encoder.cpp
+    audio_vae_encoder.cpp
     extension.cpp
   LINK_LIBRARIES
     gufo_ext_runtime
@@ -51,11 +55,14 @@ if(TARGET gufo_minimax_h3_hip)
       denoiser.hip
       dit.hip
       dense.hip
+      h3_lora_fold.hip
       prompt_encoder.hip
       sampling.hip
       video_vae.hip
+      video_vae_conv.hip
       video_vae_dense.hip
       video_vae_encoder.hip
+      audio_vae_encoder.hip
       vision_tower.hip
       attention.hip
   )

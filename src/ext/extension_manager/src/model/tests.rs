@@ -613,6 +613,33 @@ fn the_default_draft_model_is_reported_first() {
 }
 
 #[test]
+fn the_model_is_found_in_every_spelling() {
+    let _fixture = Fixture::new("model-spellings");
+    let host = &mut Script::default();
+    let config = config(&format!("[{}]", drafting("default", "optional")));
+    assert_eq!(run_with(host, &config, &["install", "d"]), 0, "{}", host.err_text());
+    for (words, prefix) in [
+        (&[&b"--model"[..], b"d"][..], &b""[..]),
+        (&[b"--model=d"], b"--model="),
+        (&[b"-m", b"d"], b""),
+        (&[b"-m=d"], b"-m="),
+        (&[b"-md"], b"-m"),
+    ] {
+        let args = [&[&b"gufo"[..], b"serve"], words].concat();
+        let mut path = None;
+        resolve_arguments(host, &config, &args, false, &mut |event| {
+            if let Found::Replace(index, value) = event {
+                assert_eq!(index, args.len() - 1);
+                path = value.strip_prefix(prefix).map(<[u8]>::to_vec);
+            }
+        })
+        .unwrap();
+        let path = path.expect("the model is found");
+        assert!(std::fs::metadata(crate::fs::path(&path)).is_ok(), "{words:?}");
+    }
+}
+
+#[test]
 fn a_component_the_extension_keeps_from_a_command_is_not_reported() {
     let fixture = Fixture::new("model-commands");
     let (host, config) = (&mut Script::default(), config("[]"));
@@ -712,6 +739,30 @@ fn ensure_installs_a_missing_model_once() {
     let host = &mut Script::default();
     ensure(host, &config, b"d", b"--mtp-model").unwrap();
     assert_eq!(installed(host), ["--dflash-model", "--mmproj", "--mtp-model"]);
+}
+
+#[test]
+fn a_component_without_an_option_is_only_installed_by_role() {
+    let _fixture = Fixture::new("model-optionless");
+    let model = drafting("default", "optional").replacen(r#""option":"--mtp-model","#, "", 1);
+    let config = config(&format!("[{model}]"));
+    let host = &mut Script::default();
+    ensure(host, &config, b"d", b"").unwrap();
+    assert!(host.out_text().contains(": weights, dflash, mmproj ("));
+
+    let host = &mut Script::default();
+    assert_eq!(run_with(host, &config, &["install", "d", "--component", "mtp"]), 0);
+    let out = host.out_text();
+    assert!(out.contains("mtp") && !out.contains("mtp.gguf"), "{out}");
+    let mut options = resolved_options(host, &config, "d");
+    options.sort();
+    assert_eq!(options, ["--dflash-model", "--mmproj"]);
+
+    let directory = model.replacen(r#""role":"mtp","#, r#""role":"mtp","entry":".","#, 1);
+    assert_eq!(
+        message(parse_one(&directory)),
+        "model d: component mtp: without an option, name the entry the model looks for"
+    );
 }
 
 #[test]

@@ -38,6 +38,8 @@ public:
   ~NemoChonkVerifyShared();
   NemoChonkVerifyShared(const NemoChonkVerifyShared&) = delete;
   NemoChonkVerifyShared& operator=(const NemoChonkVerifyShared&) = delete;
+  /// Adds what an instance allocates to `sink`, without allocating.
+  static void Count(hip::CountingSink& sink);
 
   /// Accepts every pending verification (each keeps the rows its verifier
   /// committed, or all of them) and waits for the device.
@@ -60,6 +62,9 @@ public:
 
 private:
   friend class NemoChonkTargetExecutor;
+  /// Accepts these executors' pending verifications in one engine call (no
+  /// device wait).
+  void Settle(std::span<NemoChonkTargetExecutor* const> executors);
   Engine* engine_;
   const ::nemochonk::text::Tokenizer* tok_;
   float* verify_logits_{nullptr};
@@ -71,8 +76,9 @@ private:
 /// One session's target. Verification is accepted lazily: the core verifier
 /// reads the rows' logits after FinishVerification and only then names the
 /// rows it keeps (RestoreState + CommitVerificationChunk), so the engine's
-/// Accept runs when that is known (Settle, SettleAll, or this executor's
-/// next pass).
+/// Accept runs when that is known: for a batch, once every session of the
+/// pass has committed (Settle, SettleAll, or this executor's next pass
+/// settle earlier).
 class NemoChonkTargetExecutor final
     : public speculative::ISpeculativeTargetExecutor {
 public:
@@ -81,14 +87,13 @@ public:
 
   void Reset() noexcept override {}
   /// The next verifications' rows go through the request's sampler (else
-  /// only their argmax or coupled picks are read). `margin`: every row that
-  /// can come within it of its row's maximum keeps its logit
-  /// (NemoChonkSampledScreen); none: whole rows.
+  /// only their argmax or coupled picks are read). `screen`: what the head
+  /// computes of them (NemoChonkSampledScreen); none: whole rows.
   /// `filtered`: the sampler's filters read listed rows (MakeFilteredRows).
-  void SetSampled(bool sampled, std::optional<float> margin,
+  void SetSampled(bool sampled, std::optional<HeadScreen> screen,
                   std::optional<FilteredRows> filtered) noexcept {
     sampled_ = sampled;
-    sampled_screen_ = margin;
+    sampled_screen_ = screen;
     filtered_ = filtered;
   }
   /// The verifier reads the rows it samples from where they are, up to the
@@ -147,10 +152,9 @@ public:
   /// Accepts this session's pending verification (no device wait).
   void Settle();
 
-  /// One MTP step of 1 to kMaxVerifyRows rows, a chain or a 4-row tree by
-  /// expected time (RunNemoChonkTreeStep). Returns std::nullopt when context
-  /// lookup hits (so the caller uses the wider lookup=7 chain) or when tree
-  /// verification does not apply.
+  /// One step of the session alone (RunNemoChonkTreeStep): a copy of its
+  /// context, or the MTP head's drafts as a chain or a 4-row tree. Returns
+  /// std::nullopt when tree verification does not apply.
   [[nodiscard]] std::optional<speculative::SpeculativeVerifier::StepResult>
   TryVerifyGreedyTree(sampling::TokenId current_token, std::uint32_t budget,
                       const GuidedDrafting* guide = nullptr);
@@ -163,6 +167,7 @@ private:
     int row0{0};           // first row in the shared verification logits
     int keep{0};           // rows to keep (0: all)
     bool screened{false};  // screened logits
+    bool bounded{false};   // with bounds
   };
   [[nodiscard]] Session& session() const;
   /// Starts a verification pass of `rows` rows from the session's position.
@@ -185,22 +190,24 @@ private:
       std::uint32_t start_pos, int mode = 0,
       const std::uint32_t* positions = nullptr);
   /// The screen of this executor's verification rows.
-  [[nodiscard]] std::optional<float> VerifyScreen() const;
+  [[nodiscard]] std::optional<HeadScreen> VerifyScreen() const;
   [[nodiscard]] std::span<const float> HostRow(const float* device_row);
   /// Lists the last pass's rows of these executors whose samplers read
   /// listed rows, in one launch.
   static void ListRows(NemoChonkVerifyShared& shared,
                        std::span<NemoChonkTargetExecutor* const> executors);
-  /// The sampler's distribution over a listed row of the last pass.
+  /// The sampler's distribution over a listed row of the last pass. When a
+  /// screened row does not prove one, from whole rows.
   [[nodiscard]] std::optional<sampling::SamplingDistribution>
-  ListedDistribution(std::size_t row,
-                     const sampling::SamplerState& sampler) const;
+  ListedDistribution(std::size_t row, const sampling::SamplerState& sampler);
+  /// Whole logits for the last pass's rows, listed again.
+  void WholeRows();
 
   NemoChonkVerifyShared* shared_;
   NemoChonkSlot* slot_;
   std::optional<Pending> pending_;
   bool sampled_{false};
-  std::optional<float> sampled_screen_;
+  std::optional<HeadScreen> sampled_screen_;
   std::optional<FilteredRows> filtered_;
   std::vector<ListedRow> listed_;  // the last pass's rows
   std::optional<CoupledSampling> coupled_;

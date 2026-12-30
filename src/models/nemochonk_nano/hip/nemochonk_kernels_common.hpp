@@ -13,6 +13,7 @@
 #include <type_traits>
 
 #include "src/models/nemochonk_nano/hip/nemochonk_kernels.hpp"
+#include "src/models/nemochonk_nano/hip/nemochonk_load_once.hpp"
 
 namespace gufo::models::nemochonk::hipk {
 
@@ -80,8 +81,11 @@ constexpr int kGemvTokensWide = 8;
 /// scale 0.
 constexpr std::uint32_t kQ8TailExponent = 108;
 
+template<bool kOnce = false>
 __device__ __forceinline__ uint2 Q8TailWords(const std::int8_t* row, int lane) {
-  return *reinterpret_cast<const uint2*>(row + kQ8TailCols + lane / 2 * 8);
+  const auto* p =
+      reinterpret_cast<const uint2*>(row + kQ8TailCols + lane / 2 * 8);
+  return kOnce ? LoadOnce(p) : *p;
 }
 /// The row's exponent in place, as float bits.
 __device__ __forceinline__ std::uint32_t Q8TailBase(uint2 words) {
@@ -98,19 +102,34 @@ __device__ __forceinline__ float Q8TailScale(uint2 words, std::uint32_t base,
   return Q8TailValue(base, (w >> (10 * (stripe % 3))) & 1023u);
 }
 
+/// Keeps v's two values in neighbouring registers here (no instruction).
+__device__ __forceinline__ void Neighbours(float2& v) {
+  using v2f = float __attribute__((ext_vector_type(2)));
+  v2f t = {v.x, v.y};
+  asm("" : "+v"(t));
+  v = make_float2(t.x, t.y);
+}
+
 /// One wave computes kGemvRowsPerWave rows for up to kGemvTokens tokens.
 /// Lane l reads 16 consecutive values of each 512-value stripe; per stripe
 /// it forms the 16-term dot in order, scales it by the block scale and adds
 /// it to its accumulator; the wave then sums its lanes in a fixed tree.
 /// GemvQ8Kernel's block: output rows [row_base, row_base + kWaves * kRows),
 /// tokens [t0, t0 + kTokens); `sx` is kTokens (at least 1) x 4 x kWave
-/// float4s of LDS. Every wave of the block runs it (barriers at kTokens >= 3).
+/// float4s of LDS. Every wave of the block runs it (barriers if kStageX).
 /// kK > 0: k is kK (its stripe loop unrolls, so the loads of later stripes
 /// issue before earlier stripes' FMAs; the same products and sums).
 /// kAhead: that many stripes at a time only, which takes fewer registers.
 /// kTail: the scales from the rows' tails (Q8Matrix::tail), the same values.
+/// kPaired: operands laid out for dual issue, the same values. For blocks
+/// bound by their arithmetic (four rows a wave); at two rows a wave the LDS
+/// reads bind and it is slower.
+/// kStageX: the block's waves share the inputs through `sx`, each loading some
+/// tokens; otherwise every wave reads all of them (no barriers, one float4 of
+/// `sx`), the same values.
 template<int kTokens, int kRows, int kWaves, bool kExact, int kK = 0,
-         bool kTail = false, int kAhead = kK / 512>
+         bool kTail = false, int kAhead = kK / 512, bool kPaired = false,
+         bool kStageX = (kTokens >= 3)>
 __device__ __forceinline__ void GemvQ8Rows(
     int row_base, int t0, int lane, int wave, float4 (*sx)[4][kWave],
     const std::int8_t* __restrict__ qs, const __half* __restrict__ d, int n,
@@ -123,19 +142,30 @@ __device__ __forceinline__ void GemvQ8Rows(
   };
   const int k = kK > 0 ? kK : k_arg;
   const int kb = k / 32;
+  // The launches of more rows than a block takes are the not exact ones of 8:
+  // their blocks share the weights.
+  constexpr bool kOnce = kTokens != 8 || kExact;
   float acc[kRows][kTokens] = {};
   uint2 tail[kRows];
   if constexpr (kTail) {
 #pragma unroll
     for (int r = 0; r < kRows; ++r)
-      tail[r] = Q8TailWords(
+      tail[r] = Q8TailWords<kOnce>(
           qs + static_cast<std::size_t>(min(row0 + r, n - 1)) * ldq, lane);
   }
+  // kPaired: rows and tokens in pairs (a, b) and (t, u). RDNA 3.5 issues two
+  // FMAs at once only when their operands sit in different register banks,
+  // which the compiler does not arrange: LDS holds t's and u's values side by
+  // side, and the pairs' weights and sums are kept in neighbouring registers,
+  // so that (a, t) goes with (b, u) and (b, t) with (a, u). Every row's
+  // products and sums are the plain loop's, in its order.
+  static_assert(!kPaired || (kStageX && kTokens >= 4 && kTokens % 2 == 0 &&
+                             kRows % 2 == 0));
   constexpr int kUnroll = kAhead > 0 ? kAhead : 1;
 #pragma unroll kUnroll
   for (int off0 = 0; off0 < k; off0 += 512) {
     const int off = off0 + lane * 16;
-    if constexpr (kTokens >= 3) {
+    if constexpr (kStageX) {
       if (off < k) {
         // Wave w loads tokens w, w + 8, ... (a block has 8 waves or more).
 #pragma unroll
@@ -143,8 +173,23 @@ __device__ __forceinline__ void GemvQ8Rows(
           const float4* xp =
               reinterpret_cast<const float4*>(x + x_row(tt) * ldx + off);
 #pragma unroll
-          for (int i = 0; i < 4; ++i)
-            sx[tt][i][lane] = xp[i];
+          for (int i = 0; i < 4; ++i) {
+            if constexpr (kPaired) {
+              // Values 4 i .. 4 i + 3 of token tt: t's at 0 and 2 of a
+              // float4, u's at 1 and 3.
+              const float4 v = xp[i];
+              auto* lo = reinterpret_cast<float*>(
+                  &sx[tt / 2 * 2 + i / 2][2 * i % 4][lane]);
+              auto* hi = reinterpret_cast<float*>(
+                  &sx[tt / 2 * 2 + i / 2][2 * i % 4 + 1][lane]);
+              lo[tt % 2] = v.x;
+              lo[tt % 2 + 2] = v.y;
+              hi[tt % 2] = v.z;
+              hi[tt % 2 + 2] = v.w;
+            } else {
+              sx[tt][i][lane] = xp[i];
+            }
+          }
         }
       }
       __syncthreads();
@@ -155,15 +200,75 @@ __device__ __forceinline__ void GemvQ8Rows(
 #pragma unroll
       for (int r = 0; r < kRows; ++r) {
         const int row = min(row0 + r, n - 1);
-        q[r] = *reinterpret_cast<const int4*>(
+        const auto* p = reinterpret_cast<const int4*>(
             qs + static_cast<std::size_t>(row) * ldq + off);
+        q[r] = kOnce ? LoadOnce(p) : *p;
         if constexpr (kTail)
           sc[r] = Q8TailScale(tail[r], Q8TailBase(tail[r]), off0 / 512);
         else
           sc[r] =
               __half2float(d[static_cast<std::size_t>(row) * kb + off / 32]);
       }
-      if constexpr (kTokens >= 3) {
+      if constexpr (kPaired) {
+        float2 qw[kRows / 2][16], sc2[kRows / 2];
+#pragma unroll
+        for (int p = 0; p < kRows / 2; ++p) {
+          const int4 a = q[2 * p], b = q[2 * p + 1];
+          const int wa[4] = {a.x, a.y, a.z, a.w};
+          const int wb[4] = {b.x, b.y, b.z, b.w};
+#pragma unroll
+          for (int i = 0; i < 16; ++i) {
+            qw[p][i] = make_float2(static_cast<float>(static_cast<std::int8_t>(
+                                       wa[i / 4] >> (8 * (i % 4)))),
+                                   static_cast<float>(static_cast<std::int8_t>(
+                                       wb[i / 4] >> (8 * (i % 4)))));
+            Neighbours(qw[p][i]);
+          }
+          sc2[p] = make_float2(sc[2 * p], sc[2 * p + 1]);
+          Neighbours(sc2[p]);
+        }
+#pragma unroll
+        for (int tt = 0; tt < kTokens; tt += 2) {
+          float2 at_bu[kRows / 2], bt_au[kRows / 2];
+#pragma unroll
+          for (int g = 0; g < 8; ++g) {
+            const float4 v = sx[tt + g / 4][g % 4][lane];
+#pragma unroll
+            for (int p = 0; p < kRows / 2; ++p) {
+              const float2 w0 = qw[p][2 * g], w1 = qw[p][2 * g + 1];
+              float2& s = at_bu[p];
+              float2& z = bt_au[p];
+              if (g == 0) {
+                // A product in place of an FMA onto +0: it can only differ in
+                // the sign of a zero sum, which acc (never -0) absorbs.
+                s = make_float2(w0.x * v.x, w0.y * v.y);
+                z = make_float2(w0.y * v.x, w0.x * v.y);
+              } else {
+                s.x = fmaf(w0.x, v.x, s.x);
+                s.y = fmaf(w0.y, v.y, s.y);
+                z.x = fmaf(w0.y, v.x, z.x);
+                z.y = fmaf(w0.x, v.y, z.y);
+              }
+              s.x = fmaf(w1.x, v.z, s.x);
+              s.y = fmaf(w1.y, v.w, s.y);
+              z.x = fmaf(w1.y, v.z, z.x);
+              z.y = fmaf(w1.x, v.w, z.y);
+            }
+          }
+#pragma unroll
+          for (int p = 0; p < kRows / 2; ++p) {
+            // Only here: tied at every step, the compiler picks an FMA form
+            // that has no dual issue.
+            Neighbours(at_bu[p]);
+            Neighbours(bt_au[p]);
+            const int a = 2 * p, b = a + 1;
+            acc[a][tt] = fmaf(sc2[p].x, at_bu[p].x, acc[a][tt]);
+            acc[b][tt + 1] = fmaf(sc2[p].y, at_bu[p].y, acc[b][tt + 1]);
+            acc[b][tt] = fmaf(sc2[p].y, bt_au[p].x, acc[b][tt]);
+            acc[a][tt + 1] = fmaf(sc2[p].x, bt_au[p].y, acc[a][tt + 1]);
+          }
+        }
+      } else if constexpr (kStageX) {
         float qw[kRows][16];
 #pragma unroll
         for (int r = 0; r < kRows; ++r) {
@@ -220,7 +325,7 @@ __device__ __forceinline__ void GemvQ8Rows(
         }
       }
     }
-    if constexpr (kTokens >= 3)
+    if constexpr (kStageX)
       __syncthreads();
   }
 #pragma unroll

@@ -43,8 +43,7 @@ weight for every token, mixtures of experts (MoE) only a few billion. The class
 decides its speed and how much memory it leaves for other models, such as a
 **companion** that adds voice or search to a text model. Each class has slots
 of at most two models: one for a text class, one per task for companions
-(embedding, reranking, speech to text, text to speech, and decision, which is
-in progress) and studio models
+(embedding, reranking, speech to text, text to speech, and decision) and studio models
 (image, video, music, and 3D, which is in progress).
 
 [Models](docs/models/README.md#choose-a-model) defines each class and what fits
@@ -56,20 +55,20 @@ beside it; the table below gives each model's peak memory.
 | Model | Class | Memory | What it does | Weights license |
 | --- | --- | ---: | --- | --- |
 | [DeepSeek V4.1 Flash](docs/models/deepseek-v4.1-flash.md) | Frontier | 123 GiB | Text and images, experts streamed from SSD | MIT |
-| [Qwen3.8 Flash-Next](docs/models/qwen3.8-flash-next.md) | Large MoE | 86-91 GiB | Text and images | [Qwen Community License 1.0](https://huggingface.co/Qwen/Qwen3.8-Flash-Next/blob/main/LICENSE) |
-| [NemoChonk Nano 95B-A7B](docs/models/nemochonk-nano.md) | Large MoE | 60-70 GiB | Text and images | [Mistral 5 Ecosystem Open Weight License](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/main/LICENSE.md); model-as-a-service providers and companies over $1B in revenue need a separate license |
-| [Qwen3.8 27B](docs/models/qwen3.8-27b.md) | Medium dense | 36-39 GiB | Text and images | Apache 2.0 |
-| [Qwen4 35B-A3B](docs/models/qwen4-35b-a3b.md) | Medium MoE | 36-40 GiB | Text and images | Apache 2.0 |
-| [Inkling 2 Mini](docs/models/inkling-2-mini.md) | Medium MoE | 31-32 GiB | Text and images | Apache 2.0 |
-| [EmbeddingGemma 2](docs/models/embeddinggemma-2.md) | Embedding | 1.1 GiB | Embeddings for text, images, audio and video | Apache 2.0 |
+| [Qwen3.8 Flash-Next](docs/models/qwen3.8-flash-next.md) | Large MoE | 88-94 GiB | Text and images | [Qwen Community License 1.0](https://huggingface.co/Qwen/Qwen3.8-Flash-Next/blob/main/LICENSE) |
+| [NemoChonk Nano 95B-A7B](docs/models/nemochonk-nano.md) | Large MoE | 58-68 GiB | Text and images | [Mistral 5 Ecosystem Open Weight License](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/main/LICENSE.md); model-as-a-service providers and companies over $1B in revenue need a separate license |
+| [Qwen3.8 27B](docs/models/qwen3.8-27b.md) | Medium dense | 32-35 GiB | Text and images | Apache 2.0 |
+| [Qwen4 35B-A3B](docs/models/qwen4-35b-a3b.md) | Medium MoE | 33-38 GiB | Text and images | Apache 2.0 |
+| [Inkling 2 Mini](docs/models/inkling-2-mini.md) | Medium MoE | 28-30 GiB | Text and images | Apache 2.0 |
+| [EmbeddingGemma 2](docs/models/embeddinggemma-2.md) | Embedding | 0.9 GiB | Embeddings for text, images, audio and video | Apache 2.0 |
 | [Qwen3-Reranker 0.6B](docs/models/qwen3-reranker-0.6b.md) | Reranking | 3.0 GiB | Reranking search results | Apache 2.0 |
-| [Qwen3-ASR 1.7B](docs/models/qwen3-asr.md) | Speech to text | 7.1 GiB | Speech to text | Apache 2.0 |
-| [Qwen3-TTS 1.7B](docs/models/qwen3-tts.md) | Text to speech | 7.9 GiB | Text to speech and voice cloning | Apache 2.0 |
-| Work in progress | Decision | | Typed answers about text and media | |
-| [Qwen-Image-2.1](docs/models/qwen-image-2.1.md) | Image | 30-35 GiB | Image generation and editing | [Qwen Research License](https://huggingface.co/Qwen/Qwen-Image-2.1/blob/main/LICENSE), non-commercial |
-| [Qwen-Image-2.1-Turbo](docs/models/qwen-image-2.1.md#qwen-image-21-turbo) | Image | 30-35 GiB | Eight-step image generation and editing | [Qwen Research License](https://huggingface.co/Qwen/Qwen-Image-2.1-Turbo/blob/main/LICENSE), non-commercial |
+| [Qwen3-ASR 1.7B](docs/models/qwen3-asr.md) | Speech to text | 7.0 GiB | Speech to text | Apache 2.0 |
+| [Qwen3-TTS 1.7B](docs/models/qwen3-tts.md) | Text to speech | 7.7 GiB | Text to speech and voice cloning | Apache 2.0 |
+| [Clef-2](docs/models/clef-2.md) | Decision | 23-25 GiB | Typed questions about text or images, with a probability per option | Apache 2.0 |
+| [Qwen-Image-2.1](docs/models/qwen-image-2.1.md) | Image | 30-41 GiB | Image generation and editing | [Qwen Research License](https://huggingface.co/Qwen/Qwen-Image-2.1/blob/main/LICENSE), non-commercial |
+| [Qwen-Image-2.1-Turbo](docs/models/qwen-image-2.1.md#qwen-image-21-turbo) | Image | 30-41 GiB | Eight-step image generation and editing | [Qwen Research License](https://huggingface.co/Qwen/Qwen-Image-2.1-Turbo/blob/main/LICENSE), non-commercial |
 | [MiniMax H3](docs/models/minimax-h3.md) | Video | 45-51 GiB | Video with sound | [MiniMax H3 Community License](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/LICENSE) |
-| [YuE2 3B](docs/models/yue2.md) | Music | 13 GiB | Songs from a style and lyrics | CC BY-NC 4.0, non-commercial |
+| [YuE2 3B](docs/models/yue2.md) | Music | 12 GiB | Songs from a style and lyrics | CC BY-NC 4.0, non-commercial |
 | Work in progress | 3D | | 3D objects from text or images | |
 <!-- END GENERATED README MODELS -->
 
@@ -98,23 +97,23 @@ license.
 This is the short form of the [quickstart](docs/quickstart.md): it runs Gufo in
 its container and serves Qwen4 35B-A3B, which needs about 40 GiB of free memory.
 
-Define `gufo` to run in the container, with the GPU and a writable models folder:
+Define `gufo` to run in the container, with the GPU and the folder that
+keeps models and extensions:
 
 ```sh
-mkdir -p models
+mkdir -p ~/.local/share/gufo
 gufo() {
   podman run --rm -it --network host \
     --userns=keep-id:uid=1000,gid=1000 --group-add keep-groups \
     --device /dev/kfd --device /dev/dri --device /dev/accel/accel0 \
     --ulimit memlock=-1 \
-    -e GUFO_MODELS_DIR=/models -v ./models:/models \
-    -v gufo-extensions:/home/gufo/.local/share/gufo/extensions \
+    -v ~/.local/share/gufo:/home/gufo/.local/share/gufo \
     ghcr.io/gufo-org/toolboxes/gufo-runtime:latest gufo "$@"
 }
 ```
 
 Serve the model. The first start downloads it with its DFlash2 draft model and
-image projector, about 37 GB, and checks every file:
+image projector, about 38 GB, and checks every file:
 
 ```sh
 gufo serve llm --model qwen4-35b-a3b-q4 --served-model-name qwen

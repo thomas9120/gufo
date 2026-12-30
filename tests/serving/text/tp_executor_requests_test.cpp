@@ -1,3 +1,4 @@
+#include "tests/serving/text/fake_expert_cache.hpp"
 #include "tests/serving/text/tp_executor_test_support.hpp"
 #include "tests/support/doctest.hpp"
 
@@ -198,6 +199,9 @@ TEST_CASE("OpenProducerIsNotOverdue") {
   Require(second_end.wait_for(std::chrono::milliseconds(50)) ==
               std::future_status::timeout,
           "a reuser outlasts the grace while its producer stays open");
+  // From the producer's end on, the grace bounds the verdict's round trip,
+  // which a loaded host can stretch past 5 ms.
+  pair.SetDependencyGrace(std::chrono::seconds(60));
   const auto first_end = pair.Close(std::move(first));
   const auto closed = second_end.get();
   Require(first_end.worker_error.empty() && closed.worker_error.empty(),
@@ -399,6 +403,67 @@ TEST_CASE("RankZeroSizesCacheWithinRankOne") {
   const auto run = pair.Run(prompt, 6, {}, {}, {}, true);
   Require(run.worker_error.empty(), what + ": " + run.worker_error);
   pair.RequireSameCalls(what);
+}
+
+// Rank 0 serves only once rank 1 says it has loaded: rank 1 may still be
+// reading the experts it streams long after its cache ceiling arrived.
+TEST_CASE("RankZeroWaitsForRankOneToLoad") {
+  using namespace std::chrono_literals;
+  const auto inner = std::make_shared<ToyRunner>(ToyOptions{});
+  constexpr std::size_t kAmple = std::size_t{1} << 40;
+  gufo::cache::ResourceLedger ledger{{kAmple, kAmple, kAmple, kAmple}};
+  const auto hello = gufo::server::tp_detail::EncodeDescriptors(
+      inner->CreateComponentCacheResources(ledger, 0)->adapter->Components());
+  const auto wait = [&](bool ready) {
+    std::shared_ptr<TpBulkSocket> bulk0, bulk1;
+    std::string error, failure;
+    Require(TpBulkSocket::Pair(&bulk0, &bulk1, &error), error);
+    Require(bulk1->Send({.kind = TpBulkKind::kHello, .bytes = hello.size()},
+                        hello, &error) &&
+                bulk1->Send({.kind = TpBulkKind::kCeiling, .first = 1U << 20},
+                            {}, &error),
+            error);
+    gufo::server::TpMirroredRunner runner(
+        inner, std::make_shared<CaptureSink>(), bulk0, LinkOptions());
+    Require(runner.PeerCacheCeiling(10s) == 1U << 20, "the ceiling arrives");
+    if (ready) {
+      Require(bulk1->Send({.kind = TpBulkKind::kReady}, {}, &error), error);
+    }
+    try {
+      runner.AwaitPeer(ready ? 10s : 50ms);
+    } catch (const std::exception& exception) {
+      failure = exception.what();
+    }
+    runner.EndBulk();
+    bulk1->Shutdown();
+    return failure;
+  };
+  const auto missing = wait(false);
+  Require(
+      missing.find("did not finish loading within 50 ms") != std::string::npos,
+      "rank 0 waits only so long: " + missing);
+  const auto ready = wait(true);
+  Require(ready.empty(), "the ready notice ends the wait: " + ready);
+}
+
+// A rank 1 that streams experts offers rank 0's automatic cache what its own
+// automatic cache would take, not all its host can hold.
+TEST_CASE("StreamingRankOffersItsAutomaticCache") {
+  gufo::ext::TextRunnerResourceClaim claim{};
+  claim.retained_snapshot_capacity_bytes = 10U << 20;
+  Require(gufo::server::PeerCacheOffer(claim, 2) == 10U << 20,
+          "the measured size stands in for a missing ceiling");
+  claim.retained_snapshot_ceiling_bytes = 20U << 20;
+  claim.expert_cache.prompt_cache_share_per_session_bytes = 1U << 20;
+  Require(gufo::server::PeerCacheOffer(claim, 2) == 20U << 20,
+          "a rank with resident experts offers its whole ceiling");
+  FakeExpertCache experts;
+  claim.expert_cache.store = &experts;
+  Require(gufo::server::PeerCacheOffer(claim, 2) == 2U << 20,
+          "a streaming rank offers its share per session");
+  claim.retained_snapshot_ceiling_bytes = 1U << 20;
+  Require(gufo::server::PeerCacheOffer(claim, 2) == 1U << 20,
+          "its host's ceiling bounds the offer");
 }
 
 // Rank 0's disk tier may drop a file it already announced while it opens,
@@ -603,6 +668,257 @@ TEST_CASE("GracefulStopAppliesLastRemoval") {
     (void)pair.PeerStore();
   }
   std::filesystem::remove_all(root);
+}
+
+// Per-request adapter selections (including stock and multiple scales) and
+// dynamic default updates on rank 0 mirror identically to rank 1, even when
+// the two ranks load the same adapter files from different host paths.
+TEST_CASE("LoRaAdaptersMirrorPerRequestAndDynamicDefaults") {
+  const gufo::ext::TextLoraOptions rank0_lora{
+      .files = {{.path = "/host0/a.gguf", .scale = 1.0F},
+                {.path = "/host0/b.gguf", .scale = 0.0F}},
+      .init_without_apply = false};
+  const gufo::ext::TextLoraOptions rank1_lora{
+      .files = {{.path = "/host1/a.gguf", .scale = 1.0F},
+                {.path = "/host1/b.gguf", .scale = 0.0F}},
+      .init_without_apply = false};
+  Pair pair({.lora = true}, {.lora = true}, 1, {}, 1U << 22, false, rank0_lora,
+            rank1_lora);
+
+  const auto def_a = pair.Run(prompt, 5);
+  Require(def_a.worker_error.empty(), "default a: " + def_a.worker_error);
+  pair.RequireSameCalls("default a");
+
+  const gufo::ext::TextLoraScale stock_override[] = {{.id = 0, .scale = 0.0F}};
+  const auto stock =
+      pair.Run(prompt, 5, {}, {}, {}, false, 0, {}, nullptr, stock_override);
+  Require(stock.worker_error.empty(), "stock: " + stock.worker_error);
+  Require(stock.result.tokens != def_a.result.tokens,
+          "adapted reply differs from stock reply");
+  pair.RequireSameCalls("explicit stock");
+
+  const gufo::ext::TextLoraScale combo[] = {{.id = 0, .scale = 0.5F},
+                                            {.id = 1, .scale = -0.25F}};
+  const auto mixed =
+      pair.Run(prompt, 5, {}, {}, {}, false, 0, {}, nullptr, combo);
+  Require(mixed.worker_error.empty(), "combo: " + mixed.worker_error);
+  Require(mixed.result.tokens != stock.result.tokens &&
+              mixed.result.tokens != def_a.result.tokens,
+          "multi-adapter reply differs from stock and single-adapter replies");
+  pair.RequireSameCalls("multi-adapter");
+
+  // Update defaults on rank 0 only (as POST /lora-adapters does): rank 1 must
+  // follow rank 0's per-request selection rather than its own startup default.
+  pair.registry0()->Replace({});
+  const auto now_stock = pair.Run(prompt, 5);
+  Require(now_stock.worker_error.empty(),
+          "replaced stock: " + now_stock.worker_error);
+  Require(now_stock.result.tokens == stock.result.tokens,
+          "default cleared to stock mirrors to rank 1");
+  pair.RequireSameCalls("replaced stock");
+
+  const gufo::ext::TextLoraScale default_b[] = {{.id = 1, .scale = 1.5F}};
+  pair.registry0()->Replace(default_b);
+  const auto now_b = pair.Run(prompt, 5);
+  Require(now_b.worker_error.empty(), "replaced b: " + now_b.worker_error);
+  Require(now_b.result.tokens != stock.result.tokens &&
+              now_b.result.tokens != def_a.result.tokens,
+          "replaced default adapter mirrors to rank 1");
+  pair.RequireSameCalls("replaced b");
+}
+
+// Without an adapter no request sends rank 1 a selection; after an adapted
+// request one stock request clears it, and the next sends nothing again.
+TEST_CASE("LoRaStockRequestsSendNoInstall") {
+  const gufo::ext::TextLoraOptions lora{
+      .files = {{.path = "/models/a.gguf", .scale = 1.0F}},
+      .init_without_apply = true};
+  Pair pair({.lora = true}, {.lora = true}, 1, {}, 1U << 22, false, lora, lora);
+  const auto installs = [&] {
+    return std::ranges::count_if(pair.rank1().Log(), [](const auto& line) {
+      return line.starts_with("lora ");
+    });
+  };
+  const auto stock = pair.Run(prompt, 5);
+  Require(stock.worker_error.empty() && installs() == 0,
+          "a stock request sends no selection");
+  const gufo::ext::TextLoraScale scale[] = {{.id = 0, .scale = 1.0F}};
+  const auto adapted =
+      pair.Run(prompt, 5, {}, {}, {}, false, 0, {}, nullptr, scale);
+  Require(adapted.worker_error.empty() &&
+              adapted.result.tokens != stock.result.tokens,
+          "adapted: " + adapted.worker_error);
+  const auto cleared = pair.Run(prompt, 5);
+  Require(cleared.worker_error.empty() &&
+              cleared.result.tokens == stock.result.tokens,
+          "stock after adapted: " + cleared.worker_error);
+  const auto sent = installs();
+  const auto again = pair.Run(prompt, 5);
+  Require(again.worker_error.empty() &&
+              again.result.tokens == stock.result.tokens && installs() == sent,
+          "a second stock request sends no selection");
+  pair.RequireSameCalls("stock around an adapted request");
+}
+
+// Prompt caching partitions checkpoints by LoRA selection on both RAM and disk
+// tiers across both ranks.
+TEST_CASE("LoRaAdaptersPartitionRamAndDiskCacheOnBothRanks") {
+  const auto root = std::filesystem::temp_directory_path() /
+                    ("tp2-lora-cache-" + std::to_string(::getpid()));
+  std::filesystem::remove_all(root);
+  const gufo::ext::TextLoraOptions lora_opts{
+      .files = {{.path = "/models/a.gguf", .scale = 1.0F}},
+      .init_without_apply = true};
+  const gufo::ext::TextLoraScale scale1[] = {{.id = 0, .scale = 1.0F}};
+  const gufo::ext::TextLoraScale scale_half[] = {{.id = 0, .scale = 0.5F}};
+  std::vector<TextRunnerToken> stock_tokens;
+  std::vector<TextRunnerToken> scale1_tokens;
+  {
+    Pair pair({.cache = true, .lora = true}, {.cache = true, .lora = true}, 1,
+              root, 1U << 22, false, lora_opts, lora_opts);
+    const auto warm_stock = pair.Run(prompt, 4, {}, {}, {}, true);
+    Require(warm_stock.worker_error.empty(),
+            "warm stock: " + warm_stock.worker_error);
+    stock_tokens = warm_stock.result.tokens;
+    const auto prefills_after_stock = pair.rank0().prefill_calls();
+
+    const auto hit_stock = pair.Run(prompt, 4, {}, {}, {}, true);
+    Require(hit_stock.worker_error.empty() &&
+                hit_stock.result.tokens == stock_tokens &&
+                pair.rank0().prefill_calls() == prefills_after_stock,
+            "repeated stock request hits RAM cache");
+    pair.RequireSameCalls("stock cache hit");
+
+    const auto warm_a =
+        pair.Run(prompt, 4, {}, {}, {}, true, 0, {}, nullptr, scale1);
+    Require(warm_a.worker_error.empty(), "warm a: " + warm_a.worker_error);
+    scale1_tokens = warm_a.result.tokens;
+    Require(scale1_tokens != stock_tokens,
+            "adapted request does not reuse stock cache");
+    Require(pair.rank0().prefill_calls() > prefills_after_stock,
+            "adapted request prefills its own partition");
+    const auto prefills_after_a = pair.rank0().prefill_calls();
+    pair.RequireSameCalls("adapted cache miss");
+
+    const auto warm_half =
+        pair.Run(prompt, 4, {}, {}, {}, true, 0, {}, nullptr, scale_half);
+    Require(warm_half.worker_error.empty() &&
+                pair.rank0().prefill_calls() > prefills_after_a,
+            "different scale misses adapted partition");
+    const auto prefills_after_half = pair.rank0().prefill_calls();
+    pair.RequireSameCalls("different scale cache miss");
+
+    const auto hit_a =
+        pair.Run(prompt, 4, {}, {}, {}, true, 0, {}, nullptr, scale1);
+    Require(hit_a.worker_error.empty() &&
+                hit_a.result.tokens == scale1_tokens &&
+                pair.rank0().prefill_calls() == prefills_after_half,
+            "repeated adapted request hits its RAM cache partition");
+    pair.RequireSameCalls("adapted cache hit");
+
+    pair.WaitForPeerStore(
+        [](const auto& stats) { return stats.disk_entries >= 2; },
+        "lora disk spill");
+    Require(pair.StopGracefully(std::chrono::seconds(20)),
+            "graceful stop flushes lora disk halves");
+  }
+  // Restart against the same disk tier: stock and adapted partitions restore
+  // independently without crossing.
+  {
+    Pair pair({.cache = true, .lora = true}, {.cache = true, .lora = true}, 1,
+              root, 1U << 22, false, lora_opts, lora_opts);
+    const auto restored_a =
+        pair.Run(prompt, 4, {}, {}, {}, true, 0, {}, nullptr, scale1);
+    Require(restored_a.worker_error.empty() &&
+                restored_a.result.tokens == scale1_tokens &&
+                pair.rank0().prefill_calls() == 0,
+            "adapted request restores from disk cache");
+    const auto restored_stock = pair.Run(prompt, 4, {}, {}, {}, true);
+    Require(restored_stock.worker_error.empty() &&
+                restored_stock.result.tokens == stock_tokens &&
+                pair.rank0().prefill_calls() == 0,
+            "stock request restores from its own disk cache partition");
+    pair.RequireSameCalls("lora disk restore");
+  }
+  std::filesystem::remove_all(root);
+}
+
+// Nonfinite logits produced under an active LoRA selection fail only that
+// request, end collective scopes cleanly, and leave the pair healthy.
+TEST_CASE("LoRaNonfiniteLogitsIsolatesRequestWithoutBreakingPair") {
+  auto scope0 = std::make_shared<RecordingScope>();
+  auto scope1 = std::make_shared<RecordingScope>();
+  const gufo::ext::TextLoraOptions lora_opts{
+      .files = {{.path = "/models/a.gguf", .scale = 1.0F}},
+      .init_without_apply = true};
+  Pair pair({.lora = true, .nonfinite_lora_scale = 50.0F},
+            {.lora = true, .nonfinite_lora_scale = 50.0F}, 1, {}, 1U << 22,
+            false, lora_opts, lora_opts, scope0, scope1);
+
+  const gufo::ext::TextLoraScale huge[] = {{.id = 0, .scale = 100.0F}};
+  const auto failed =
+      pair.Run(prompt, 4, {}, {}, {}, false, 0, {}, nullptr, huge);
+  Require(!failed.worker_error.empty(),
+          "nonfinite adapted request reports failure");
+  Require(scope0->aborted.empty() && scope1->aborted.empty(),
+          "nonfinite adapted request does not abort collective scopes");
+  Require(!scope0->began.empty() && scope0->ended == scope0->began.size() &&
+              scope1->ended == scope1->began.size(),
+          "collective scopes ended cleanly on both ranks");
+
+  const gufo::ext::TextLoraScale normal[] = {{.id = 0, .scale = 1.0F}};
+  const auto recovered =
+      pair.Run(prompt, 5, {}, {}, {}, false, 0, {}, nullptr, normal);
+  Require(recovered.worker_error.empty() && recovered.result.tokens.size() == 5,
+          "subsequent adapted request succeeds after nonfinite failure: " +
+              recovered.worker_error);
+  pair.RequireSameCalls("after nonfinite lora recovery");
+}
+
+// TextLoraRegistry::StartupIdentity matches identical adapters at different
+// host paths and changes on content, order, kind, scale, or init_without_apply.
+TEST_CASE("LoRaStartupIdentityDetectsMismatches") {
+  ToyRunner runner({.lora = true});
+  const auto id_of = [&](const gufo::ext::TextLoraOptions& options) {
+    gufo::server::TextLoraRegistry registry(runner, options);
+    return registry.StartupIdentity();
+  };
+  const std::array<std::uint8_t, 32> zero{};
+  Require(id_of({}) == zero, "empty registry has zero startup identity");
+
+  const auto base = id_of({{{.path = "/r0/a.gguf", .scale = 1.0F},
+                            {.path = "/r0/b.gguf", .scale = 0.5F}},
+                           false});
+  Require(base != zero, "non-empty registry has non-zero startup identity");
+  Require(id_of({{{.path = "/r1/other/a.gguf", .scale = 1.0F},
+                  {.path = "/r1/other/b.gguf", .scale = 0.5F}},
+                 false}) == base,
+          "startup identity ignores host file paths");
+  Require(id_of({{{.path = "/r0/b.gguf", .scale = 0.5F},
+                  {.path = "/r0/a.gguf", .scale = 1.0F}},
+                 false}) != base,
+          "startup identity detects adapter order changes");
+  Require(id_of({{{.path = "/r0/a.gguf", .scale = 1.0F},
+                  {.path = "/r0/c.gguf", .scale = 0.5F}},
+                 false}) != base,
+          "startup identity detects adapter content changes");
+  Require(id_of({{{.path = "/r0/a.gguf", .scale = 1.0F},
+                  {.path = "/r0/b.gguf", .scale = 0.25F}},
+                 false}) != base,
+          "startup identity detects initial scale changes");
+  Require(id_of({{{.path = "/r0/a.gguf", .scale = 1.0F},
+                  {.path = "/r0/b.gguf", .scale = 0.5F}},
+                 true}) != base,
+          "startup identity detects init_without_apply differences");
+  Require(id_of({{{.path = "/r0/a.gguf",
+                   .scale = 1.0F,
+                   .kind = gufo::ext::TextAdapterKind::kSteeringAddition},
+                  {.path = "/r0/b.gguf", .scale = 0.5F}},
+                 false}) != base,
+          "startup identity detects adapter kind differences");
+  Require(id_of({{{.path = "/r0/a.gguf", .scale = -0.0F}}, false}) ==
+              id_of({{{.path = "/r0/a.gguf", .scale = 0.0F}}, false}),
+          "startup identity canonicalizes negative zero scale");
 }
 
 }  // namespace

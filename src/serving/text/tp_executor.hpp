@@ -14,13 +14,17 @@
 #include <mutex>
 #include <optional>
 #include <span>
+#include <stop_token>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
 #include "src/ext/text_tp.hpp"
 #include "src/runtime/cache/tp_peer_store.hpp"
+#include "src/serving/text/expert_cache_grant.hpp"
+#include "src/serving/text/text_lora.hpp"
 #include "src/serving/text/text_model_runner.hpp"
 #include "src/serving/text/tp_bulk.hpp"
 #include "src/serving/text/tp_control.hpp"
@@ -191,7 +195,8 @@ public:
   /// which rebuilds the constraint or breaks the pair. Its multi-token cycles
   /// are then mirrored like an unconstrained request's, and the constraint's
   /// runtime failures end a call on both ranks instead of breaking the pair.
-  void BeginRequest(std::uint64_t sequence, bool constraint_mirrored = false);
+  void BeginRequest(std::uint64_t sequence, bool constraint_mirrored = false,
+                    bool lora_mirrored = false);
   /// Withdraws `sequence` after `BeginRequest` when rank 1 was never told
   /// about it: no model call was made, nothing is sent, and nothing of it
   /// is kept (it is no rejected producer).
@@ -208,7 +213,8 @@ public:
   /// its request ended. The request then fails too.
   [[nodiscard]] bool AwaitDependencies(std::uint64_t sequence) const;
   /// How long an ended producer's verdict may take. For tests.
-  void SetDependencyGrace(std::chrono::milliseconds grace) noexcept {
+  void SetDependencyGrace(std::chrono::milliseconds grace) {
+    const std::lock_guard<std::mutex> lock(mutex_);
     dependency_grace_ = grace;
   }
   /// Why the instruction channel failed, or empty while it works.
@@ -224,6 +230,10 @@ public:
   /// what it commits.
   [[nodiscard]] std::size_t PeerCacheCeiling(
       std::chrono::milliseconds timeout) const;
+  /// After SendCacheBudget: waits until rank 1 can run calls, so the pair
+  /// does not serve while rank 1 still reads the experts it streams. Throws
+  /// when that takes longer than `timeout`, or the connection is lost first.
+  void AwaitPeer(std::chrono::milliseconds timeout) const;
 
   [[nodiscard]] TextRunnerDescriptor Descriptor() const override;
   [[nodiscard]] TextRunnerResourceClaim ResourceClaim() const override;
@@ -267,7 +277,7 @@ public:
       const TextPromptContext& context) const override;
   [[nodiscard]] std::shared_ptr<const TextPromptContext> DecodePromptContext(
       std::span<const std::uint8_t> bytes) const override;
-  [[nodiscard]] TextGenerationBackend::InitialOutputState InitialOutputState(
+  [[nodiscard]] ext::InitialOutputState InitialOutputState(
       const ChatRequest& request) const override;
   [[nodiscard]] std::string Decode(
       std::span<const TextRunnerToken> tokens) const override;
@@ -301,6 +311,15 @@ public:
   [[nodiscard]] TextPrefillStep Prefill(
       TextRunnerState& state, std::span<const TextRunnerToken> prompt,
       std::size_t offset, std::size_t max_input_tokens) const override;
+  [[nodiscard]] std::optional<std::size_t> PrefillCheckpointBytes(
+      const TextRunnerState& state, std::span<const TextRunnerToken> prompt,
+      std::size_t offset, std::size_t max_input_tokens,
+      std::size_t boundary) const override;
+  [[nodiscard]] TextPrefillStep PrefillThrough(
+      TextRunnerState& state, std::span<const TextRunnerToken> prompt,
+      std::size_t offset, std::size_t max_input_tokens,
+      std::span<const std::size_t> boundaries,
+      const InPassConsumer& consume) const override;
   [[nodiscard]] TextDecodeSelection SelectNext(
       TextRunnerState& state, sampling::SamplerState& sampler) const override;
   void Advance(TextRunnerState& state, TextRunnerToken token) const override;
@@ -317,17 +336,24 @@ public:
       const TextRunnerState& state) const override;
   void PrepareCancellation(TextRunnerState& state) const override;
   void Idle() const override;
-  /// Rank 1 does not mirror adapters yet: registering one fails, naming TP2,
-  /// rather than reporting that the model has no text LoRA.
+  /// Forwards registration to the wrapped runner and mirrors `Install` to rank
+  /// 1 when the wrapped runner supports text LoRA; null otherwise.
   [[nodiscard]] ext::TextLoraCapability* TextLora() override;
 
 private:
-  class NoTp2Lora final : public ext::TextLoraCapability {
+  class MirroredLora final : public ext::TextLoraCapability {
   public:
+    explicit MirroredLora(const TpMirroredRunner& owner) : owner_(owner) {}
     ext::TextLoraRegistration Register(const std::string& path) override;
+    ext::TextLoraRegistration RegisterSteering(
+        const std::string& path, ext::TextAdapterKind kind) override;
     void Install(
-        TextRunnerState&,
+        TextRunnerState& state,
         std::shared_ptr<const ext::TextLoraSelection> selection) const override;
+    void FinalizeRegistration(std::size_t sessions) override;
+
+  private:
+    const TpMirroredRunner& owner_;
   };
   [[nodiscard]] std::unique_ptr<ComponentCacheResources>
   WrapComponentCacheResources(
@@ -344,6 +370,7 @@ private:
     std::uint64_t count{0};
     TpExecutionDigest digest;
     bool constraint_mirrored{false};
+    bool lora_mirrored{false};
   };
   /// Where an instruction went: its request and channel-wide index.
   struct Sent {
@@ -361,6 +388,9 @@ private:
   [[nodiscard]] bool ConstraintShared(
       const TextRunnerState& state,
       const sampling::SamplerState& sampler) const;
+  /// Whether the request `state` is leased to runs with an active LoRA
+  /// selection mirrored to rank 1.
+  [[nodiscard]] bool LoraShared(const TextRunnerState& state) const;
   /// One token for each member: selected here, then advanced as one mirrored
   /// batch. For a batch rank 1 could not run with rank 0's draft counts.
   [[nodiscard]] std::vector<TextDecodeStep> DecodeOneTokenBatch(
@@ -388,6 +418,12 @@ private:
   /// A cache operation that belongs to no request, unacknowledged and
   /// acknowledged. Both throw when the channel failed.
   void SendCacheOp(const TpInstruction& instruction) const;
+  /// Prefill, or with `boundaries` PrefillThrough, on both ranks.
+  [[nodiscard]] TextPrefillStep PrefillCall(
+      TextRunnerState& state, std::span<const TextRunnerToken> prompt,
+      std::size_t offset, std::size_t max_input_tokens,
+      std::span<const std::size_t> boundaries,
+      const InPassConsumer& consume) const;
   void SyncCacheOp(const TpInstruction& instruction) const;
   /// Fails the pair: records the first reason, stops the sink's channel and
   /// wakes `AwaitDependencies`. `FailLocked` needs `mutex_` held.
@@ -406,7 +442,7 @@ private:
   const ext::experimental::TpTextRunner* tp_{nullptr};
   std::shared_ptr<TpInstructionSink> sink_;
   std::shared_ptr<TpCallScope> scope_;
-  NoTp2Lora no_lora_;
+  MirroredLora lora_{*this};
   mutable std::recursive_mutex call_mutex_;
   bool multi_token_decode_{false};
   mutable std::mutex mutex_;
@@ -415,6 +451,18 @@ private:
   mutable std::unordered_map<std::uint32_t, std::uint64_t> leases_;
   /// State id to the last request that changed it, zero after a reset.
   mutable std::unordered_map<std::uint32_t, std::uint64_t> producers_;
+  /// The last LoRA selection sent to rank 1 for a state, and its request.
+  struct LoraInstall {
+    std::uint64_t sequence{0};
+    bool active{false};
+  };
+  mutable std::unordered_map<std::uint32_t, LoraInstall> lora_installs_;
+  /// The kept in-pass checkpoint a state shows while the cache copies it.
+  struct Exposed {
+    std::uint32_t state;
+    std::uint32_t index;
+  };
+  mutable std::optional<Exposed> exposed_;
   /// Requests rank 1 has not judged yet, and those it disagreed with.
   mutable std::unordered_set<std::uint64_t> unsettled_;
   mutable std::unordered_set<std::uint64_t> rejected_;
@@ -436,6 +484,12 @@ private:
   /// Last: its reader thread uses everything above.
   std::unique_ptr<Bulk> bulk_;
 };
+
+/// The prompt-cache backing rank 1 offers an automatic rank 0 (`peer_budget`):
+/// all its host can hold, but the automatic size of `sessions` sessions while
+/// it streams experts, which take the memory that size leaves.
+[[nodiscard]] std::size_t PeerCacheOffer(
+    const ext::TextRunnerResourceClaim& claim, std::size_t sessions);
 
 /// Rank 1's side of a TP2 pair: executes rank 0's instructions on its own
 /// states, which it creates up front in the same number and order as rank 0's
@@ -463,7 +517,8 @@ public:
       cache::TpPeerStoreOptions store = {},
       std::optional<std::size_t> load_read_ahead = std::nullopt,
       bool peer_budget = false,
-      std::chrono::milliseconds budget_timeout = TpLinkOptions{}.load_timeout);
+      std::chrono::milliseconds budget_timeout = TpLinkOptions{}.load_timeout,
+      std::shared_ptr<const TextLoraRegistry> lora_registry = {});
   ~TpExecutor();
 
   using Respond = std::function<bool(const TpControlResponse&, std::string*)>;
@@ -550,6 +605,7 @@ private:
   [[nodiscard]] bool EndScope(std::uint64_t index, std::string* error);
 
   std::shared_ptr<TextModelRunner> runner_;
+  std::shared_ptr<const TextLoraRegistry> lora_registry_;
   /// `runner_`'s TP2 hooks, or the defaults without them.
   const ext::experimental::TpTextRunner* tp_{nullptr};
   std::shared_ptr<TpCallScope> scope_;
@@ -561,7 +617,12 @@ private:
   std::vector<std::unique_ptr<TextRunnerState>> states_;
   /// Per state: rank 1's greedy choice from the logits its last call left.
   std::vector<std::optional<OwnChoice>> choices_;
+  /// The state whose last prefill kept in-pass checkpoints, while stashes may
+  /// still read them.
+  std::optional<std::uint32_t> kept_state_;
   std::unordered_map<std::uint64_t, std::unique_ptr<Request>> requests_;
+  /// Held while a command runs; `relief_thread_` works between requests.
+  std::mutex execute_mutex_;
   std::uint64_t next_index_{0};
   /// Holds payloads from `resources_`' pool.
   std::unique_ptr<cache::TpPeerStore> store_;
@@ -589,8 +650,12 @@ private:
   /// they read, so it joins them first.
   class LoadReaders;
   std::unique_ptr<LoadReaders> readers_;
-  /// Last: its thread uses the store above.
+  /// Its thread uses the store above.
   std::unique_ptr<Bulk> bulk_;
+  /// While no request is open, gives streamed experts' memory back to the
+  /// host when other programs need it, as rank 0's scheduler does for its own.
+  void RelieveExperts(std::stop_token stop, ExpertCacheRelief relief);
+  std::jthread relief_thread_;
 };
 
 }  // namespace gufo::server

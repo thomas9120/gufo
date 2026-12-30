@@ -17,6 +17,11 @@
 #include <vector>
 
 #include "src/platform/os/mapped_file.hpp"
+#include "src/runtime/cache/expert_cache.hpp"
+
+namespace gufo::distributed {
+class TpCommunicator;
+}
 
 namespace gufo::expert_stream {
 
@@ -24,15 +29,17 @@ namespace gufo::expert_stream {
  * format storing several tensors per expert back to back may use one. */
 inline constexpr uint32_t kMaxPieces = 16;
 
-/* One piece of every expert of a layer: expert e's bytes are
- * [offset + e * bytes, offset + (e + 1) * bytes) of file, as for a GGUF
- * expert tensor whose expert dimension is outermost. The store reopens the
+/* One piece of every expert of a layer: expert e's bytes are the `bytes` at
+ * offset + e * stride of file. Without a stride the experts lie back to back,
+ * as in a GGUF expert tensor whose expert dimension is outermost; with one,
+ * the piece is a part of each expert (a rank's rows). The store reopens the
  * handle for its reads (platform::ReopenRandomReadFile: unbuffered where the
  * platform allows it) and never closes `file`, which must outlive the store. */
 struct Piece {
   platform::PlatformFile file = platform::kInvalidFile;
   uint64_t offset = 0;
-  uint64_t bytes = 0;  // one expert
+  uint64_t bytes = 0;   // one expert
+  uint64_t stride = 0;  // from one expert to the next: 0 for `bytes`
 };
 
 /* The streamed experts. Layers are numbered in evaluation order: the
@@ -105,10 +112,26 @@ struct Policy {
   uint32_t sweep_tokens = 1024;
   uint32_t demand_stage_rows = 64;    // expert rows the demand stage holds
   uint32_t prefetch_stage_rows = 96;  // rows of the two prefetch halves
+  /* A decode prediction (Store::Predict) reads at most this many uncached
+   * experts, best rank first, with at most decode_prefetch_tasks 512 KiB
+   * reads in flight. Few of them are routed, and the next layer's demand
+   * reads queue behind the rest on the same drives. */
+  uint32_t decode_prefetch_experts = 2;
+  /* 0 sizes the reads in flight by the drives' measured rate (the seed's,
+   * Store::ReadBytesPerSecond): as many as they finish in
+   * decode_prefetch_queue_us, so the queue a demand read waits behind lasts
+   * the same on one drive or several. Until a rate is measured, decode
+   * predictions read nothing. */
+  uint32_t decode_prefetch_tasks = 0;
+  uint32_t decode_prefetch_queue_us = 1500;
   /* A binary routing trace (see Store::Tracing) when nonempty. */
   std::string trace_path;
   /* Prefix of log lines and errors. */
   std::string log_tag = "experts";
+  /* On a rank of a pair, its communicator, which outlives the store: it
+   * restarts a GPU that stops while Prepare waits for the routes
+   * (distributed::GpuWait). */
+  distributed::TpCommunicator* communicator = nullptr;
 };
 
 struct Stats {
@@ -156,7 +179,20 @@ struct Overlap {
   const void* const* table = nullptr;  // [pieces] device tables
 };
 
-class Store {
+/* Routes that kernels on `stream` write straight to host memory (coherent, as
+ * the count is): whole once *count, which the device adds to, has reached
+ * `whole`. */
+struct LandingRoutes {
+  uint32_t* count = nullptr;
+  uint32_t whole = 0;
+  hipStream_t stream = nullptr;
+};
+
+/* Device memory a store holds beside its cache: the rows its reads land in, of
+ * the demand stage and of the prefetch stage. Small tables are left out. */
+uint64_t StageBytes(const Layout& layout, const Policy& policy);
+
+class Store final : public cache::ExpertCache {
 public:
   struct Impl;
 
@@ -164,7 +200,7 @@ public:
    * stream cannot be created. */
   static std::unique_ptr<Store> Create(const Layout& layout,
                                        const Policy& policy);
-  ~Store();
+  ~Store() override;
   Store(const Store&) = delete;
   Store& operator=(const Store&) = delete;
 
@@ -175,6 +211,16 @@ public:
    * NOCOW (`chattr +C`) directory: direct reads of copy-on-write files are
    * not direct. */
   bool AttachTails(const char* path);
+
+  /* The bulk read rate the seed measured across the model's drives, 0
+   * before it. */
+  double ReadBytesPerSecond() const;
+
+  /* Reads in flight a decode prediction may keep (Policy::
+   * decode_prefetch_tasks), 0 when decode predictions read nothing; Predict
+   * refuses them then, so a caller can skip the router pass that makes
+   * them. */
+  uint32_t DecodePrefetchTasks() const;
 
   /* Sizes the cache to the host's grant and fills it: the cache and its
    * prefetch stage take at most grant_bytes. Allocates the stage (bought on
@@ -188,7 +234,7 @@ public:
    * do (see TextRunnerExpertCacheClaim). A nonzero cache_limit_bytes still
    * bounds the cache. False when the stage, the shrink or the reads
    * failed. */
-  bool Fit(uint64_t grant_bytes);
+  bool Fit(uint64_t grant_bytes) override;
 
   /* Gives memory back to the host after Fit: frees whole chunks, newest
    * first, until at least `bytes` went or the cache is empty, and holds the
@@ -198,25 +244,29 @@ public:
    * be lent. Waits for queued predictions and drops any background
    * prefetch; call it only while no Prepare runs (serving does when idle).
    * Returns the bytes freed; the cache is held even when that is 0. */
-  uint64_t Release(uint64_t bytes);
+  uint64_t Release(uint64_t bytes) override;
   /* Lets the cache grow back to its grant after Release; it regrows as
    * misses need it, while more than FloorBytes stay available. Returns the
    * bytes the limit rose by: 0 when Release held nothing back. */
-  uint64_t Restore();
+  uint64_t Restore() override;
   /* Bytes Release freed since Fit or the last Restore. */
-  uint64_t ReleasedBytes() const;
+  uint64_t ReleasedBytes() const override;
+  /* Bytes of experts the cache holds (Stats::cache_bytes). */
+  uint64_t CacheBytes() const override;
   /* Free memory below which the cache stops growing
    * (Policy::live_floor_bytes). */
-  uint64_t FloorBytes() const;
+  uint64_t FloorBytes() const override;
   /* Whether the cache lives in device memory the host does not share: an
    * integrated GPU's dedicated memory where it exceeds the host's available
    * memory (Windows with a BIOS carve-out). Host memory pressure then does
    * not concern it. */
-  bool InDeviceMemory() const;
+  bool InDeviceMemory() const override;
   /* Memory the cache may grow into now, as a grant counts it: the free
    * dedicated memory when InDeviceMemory, else the host memory available
-   * (gufo::ext::HostAvailableBytes). */
-  uint64_t AvailableBytes() const;
+   * (gufo::ext::HostAvailableBytes), on Windows at most what the GPU may
+   * still use of it. `pinned_bytes` is host memory the caller pinned for the
+   * GPU, which counts against that. */
+  uint64_t AvailableBytes(uint64_t pinned_bytes = 0) const override;
   /* Device memory Fit still allocates beside the cache: the prefetch stage,
    * 0 once it exists. */
   uint64_t PendingStageBytes() const;
@@ -238,13 +288,25 @@ public:
    * ordering. With routes_ready, an event recorded on `stream` once the
    * routes are written, the routes are read without waiting for work queued
    * after it; that work must not touch the expert stage, slots or tables.
-   * An overlap callback queues its work on `stream` too. */
+   * An overlap callback queues its work on `stream` too.
+   *
+   * With `landing`, `routes` is host memory and routes_ready is not used: the
+   * routes are read as soon as they are whole, some 20 us before an event
+   * after the kernel that writes them would show. As with the event, only
+   * work that touches no stage, slot or table may be queued meanwhile. */
   bool Prepare(uint32_t layer, const int32_t* routes, uint32_t n_tokens,
                const void** tables,
                bool (*overlap)(void*, const Overlap*) = nullptr,
                void* overlap_context = nullptr,
                hipEvent_t routes_ready = nullptr, hipStream_t stream = nullptr,
-               uint32_t route_width = 0);
+               uint32_t route_width = 0,
+               const LandingRoutes* landing = nullptr);
+
+  /* The device table of `layer` for one piece as its last Prepare left it, to
+   * read weights ahead of the next one: an expert's entry may meanwhile hold
+   * another one's bytes, but always bytes the store owns. Null when the cache
+   * shrank since. */
+  const void* const* LastTable(uint32_t layer, uint32_t piece) const;
 
   /* Queue a background read of the given uncached experts of `layer` into
    * the stage set the layer's next Prepare consumes, without displacing
@@ -259,9 +321,14 @@ public:
 
   /* Records a router prediction whose ids `done` signals in caller-owned
    * pinned memory; a store thread submits the prefetch when the event lands.
-   * False when the record was refused (best effort by design). */
+   * `decode` marks a decode batch's prediction, rows of top_k ids in rank
+   * order: its reads run beside and after the demand reads but never hold
+   * them back, and the layer's Prepare keeps what it routes, landed or not,
+   * and cancels the rest (Policy::decode_prefetch_experts), and only when
+   * DecodePrefetchTasks() is nonzero. False when the record was refused
+   * (best effort by design). */
   bool Predict(uint32_t layer, hipEvent_t done, const int32_t* ids,
-               uint32_t count, bool wide);
+               uint32_t count, bool wide, bool decode = false);
 
   /* Reopens the prediction window at `layer`, the next Prepare's target, when
    * an evaluation starts somewhere other than after the last prepared layer.

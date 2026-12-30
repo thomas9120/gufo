@@ -261,11 +261,13 @@ generation.
 
 ### Kernel resource check
 
-The check reads the code objects in a binary. It does not use a GPU. Run it
-after each compiler or ROCm update, and after each kernel change:
+The check reads the code objects in a binary. It does not use a GPU. The Nix
+package build runs it, except when the package has extensions added with
+`override`. For a quicker answer after a kernel change, run it alone. In a Nix
+package `bin/gufo` is a wrapper script, and the binary is `bin/.gufo-wrapped`:
 
 ```sh
-python3 tools/ci/check-kernel-resources.py result/bin/gufo \
+python3 tools/ci/check-kernel-resources.py result/bin/.gufo-wrapped \
   --baseline tools/ci/kernel-resources.json
 ```
 
@@ -274,8 +276,15 @@ each kernel that has more scratch, more spilled VGPRs or less VGPR occupancy
 than in the base build:
 
 ```sh
-python3 tools/ci/check-kernel-resources.py new/bin/gufo --compare old/bin/gufo
+python3 tools/ci/check-kernel-resources.py new/bin/.gufo-wrapped --compare old/bin/.gufo-wrapped
 ```
+
+A kernel whose parameters changed is compared with the kernel of the same
+function name and template arguments. This needs `c++filt` or `llvm-cxxfilt` on
+`PATH`. The exit status is 1 if the scratch of a kernel increases, or if a
+kernel without a partner in the base build uses scratch. That includes a new
+kernel whose scratch the baseline allows, so read the list before you treat
+the status as a regression.
 
 Change the baseline only after you decide that a new allowance is correct.
 Use `--write-baseline` and record the reason with `--note`.

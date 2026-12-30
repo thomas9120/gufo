@@ -287,7 +287,19 @@
       ],
       "role": "test"
     },
+    "deepseek41flash_prompt_lookup_test": {
+      "requires": [
+        "testing"
+      ],
+      "role": "test"
+    },
     "deepseek41flash_tp_dspark_test": {
+      "requires": [
+        "testing"
+      ],
+      "role": "test"
+    },
+    "deepseek41flash_tp_load_test": {
       "requires": [
         "testing"
       ],
@@ -360,6 +372,13 @@
       ],
       "role": "test"
     },
+    "deepseek41flash_fused_rows_test": {
+      "requires": [
+        "testing",
+        "hip"
+      ],
+      "role": "test"
+    },
     "deepseek41flash_hc_state_pass_test": {
       "requires": [
         "testing",
@@ -375,6 +394,13 @@
       "role": "test"
     },
     "deepseek41flash_mmq_typed_test": {
+      "requires": [
+        "testing",
+        "hip"
+      ],
+      "role": "test"
+    },
+    "deepseek41flash_q8_levels_test": {
       "requires": [
         "testing",
         "hip"
@@ -470,8 +496,16 @@
       "ctest": "deepseek41flash\\.tp_plan"
     },
     {
+      "target": "deepseek41flash_prompt_lookup_test",
+      "ctest": "deepseek41flash\\.prompt_lookup"
+    },
+    {
       "target": "deepseek41flash_tp_dspark_test",
       "ctest": "deepseek41flash\\.tp_dspark"
+    },
+    {
+      "target": "deepseek41flash_tp_load_test",
+      "ctest": "deepseek41flash\\.tp_load"
     },
     {
       "target": "deepseek41flash_openai_chat_test",

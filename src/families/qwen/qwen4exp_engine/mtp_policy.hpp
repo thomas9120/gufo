@@ -12,7 +12,16 @@
 
 namespace gufo::models::qwen4exp {
 
+inline constexpr std::uint32_t kMaxDecodeSessions = 16;
 inline constexpr std::uint32_t kMaxMtpDraftTokens = 7;
+
+// Only the Qwen4 target has wide decode. DFlash2 has its own eight-block
+// proposal workspace, independent of the target's verification capacity.
+[[nodiscard]] constexpr std::uint32_t DecodeSessionLimit(const Geometry& shape,
+                                                         bool dflash) noexcept {
+  return !dflash && shape == kQwen4_35B_A3BGeometry ? kMaxDecodeSessions : 8U;
+}
+
 /// A chain ends after its first proposal below its gate: the head's
 /// probability of a greedy draft, or the proposal probability q of a sampled
 /// one.
@@ -92,7 +101,7 @@ public:
                       std::uint32_t concurrency = 1)
       : costs_(&costs),
         limit_(std::clamp(limit, 1U, kMaxMtpDraftTokens)),
-        concurrency_(std::clamp(concurrency, 1U, 8U)) {
+        concurrency_(std::clamp(concurrency, 1U, kMaxDecodeSessions)) {
     Reset();
   }
 
@@ -270,7 +279,7 @@ public:
 
   [[nodiscard]] std::uint32_t Choose(std::span<const Row> rows,
                                      std::uint32_t context) const noexcept {
-    if (rows.empty() || rows.size() > 8)
+    if (rows.empty() || rows.size() > kMaxDecodeSessions)
       return 0;
     const auto& cell = CellFor(rows.size(), context);
     std::uint32_t cap = kMaxMtpDraftTokens;
@@ -327,11 +336,14 @@ public:
     stable_cycles_ = 0;
   }
 
+  /// `surplus` of the cycle's `rows` are copied ones beyond the planned width.
+  /// A cycle's time grows evenly with its rows, so they are taken off at the
+  /// rate the measured plain cycle gives; without one, nothing is learned.
   void Observe(std::size_t concurrency, std::uint32_t context,
-               std::uint32_t drafts, float ms,
-               bool same_drafts = true) noexcept {
-    if (concurrency == 0 || concurrency > 8 || drafts > kMaxMtpDraftTokens ||
-        !std::isfinite(ms) || ms <= 0)
+               std::uint32_t drafts, float ms, bool same_drafts = true,
+               std::size_t rows = 0, std::size_t surplus = 0) noexcept {
+    if (concurrency == 0 || concurrency > kMaxDecodeSessions ||
+        drafts > kMaxMtpDraftTokens || !std::isfinite(ms) || ms <= 0)
       return;
     const auto bin = ContextBin(context);
     const bool same_cohort =
@@ -351,6 +363,15 @@ public:
       return;
     }
     cell.last_drafts = drafts;
+    if (surplus != 0) {
+      if (cell.samples[0] == 0 || rows <= concurrency) {
+        ++cell.cycles;
+        return;
+      }
+      const float extra = std::max(ms - cell.ms[0], 0.0F);
+      ms -= extra * static_cast<float>(surplus) /
+            static_cast<float>(rows - concurrency);
+    }
     auto& count = cell.samples[drafts];
     auto& estimate = cell.ms[drafts];
     // Drop first-use graph/allocation cost once a warmed sample arrives.
@@ -384,7 +405,7 @@ private:
     return cells_[concurrency - 1][ContextBin(context)];
   }
   const MtpCostTable* costs_;
-  std::array<std::array<Cell, 8>, 8> cells_{};
+  std::array<std::array<Cell, 8>, kMaxDecodeSessions> cells_{};
   std::size_t last_concurrency_{0};
   unsigned last_context_bin_{0};
   unsigned stable_cycles_{0};

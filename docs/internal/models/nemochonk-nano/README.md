@@ -51,8 +51,13 @@ stay F32. Checkpoints inside a pass are captured in place.
   its time, then takes the chain or 4-row tree with the most expected tokens
   for its cost. The acceptance chances and pass costs are constants fitted
   on gfx1151 at Q4 (`nemochonk_nano_spec_check --trace` records the data);
-  they change speed, never tokens. Other steps draft up to three tokens, a
-  further one only after one the head gives at least 0.7. Drafting shortlists the head's rows by their signs; the Q8 head verifies.
+  they change speed, never tokens. A step can copy its context instead
+  (`FindCopy`): after 16 matching tokens or more, the 15 that followed them,
+  verified in one pass of 16 rows without a draft; after 4 to 15 (guided: 8 to
+  15), the 7 that followed them if the head's first draft is the first of
+  them. A copy ends before a stop token and before a token the grammar
+  refuses. Drafting shortlists the head's rows by their signs; the Q8 head
+  verifies.
   Coupled sampling (`nemochonk_coupled.*`, `hip/nemochonk_coupled.*`):
   with temperature alone or with min-p, every token is the argmax over the
   min-p set of (logit - max) / T plus a Gumbel variate hashed from (the
@@ -77,16 +82,32 @@ stay F32. Checkpoints inside a pass are captured in place.
   rejection sampling.
 - Several sessions decode in one pass (`AdvanceBatch`, `DecodeBatch`; up to
   16). With MTP a pass has 16 verify rows: one for each session, the others
-  for the drafts most likely to be accepted (`BatchVerifyPlanner`).
+  for the drafts most likely to be accepted (`BatchVerifyPlanner`). A session
+  in it copies 3 tokens after 8 matching ones and 7 after 16, without asking
+  the head.
 - Picks that need only the largest logits read a screened head
-  (`hip/nemochonk_head_screen.*`): a one-bit and then a two-bit sketch rule
-  out rows, and the Q8 head computes the rest. A row that reaches the maximum
-  is missed with a probability of at most 2^-50.
+  (`hip/nemochonk_head_screen.*`): one bit for two thirds of each row's
+  values, then for all of them, then a second bit rule out rows, and the Q8
+  head computes the rest. A row that reaches the maximum is missed with a
+  probability of at most 2^-50.
+- Top-p without top-k needs the total mass of the row as well. There the screen
+  (up to 4 rows a pass) computes the logits within 15 temperatures of the
+  maximum and leaves an upper bound in place of every other one. The nucleus
+  is the sampler's if the exact mass and the bounded mass give the same one
+  (`FilteredDistribution`); otherwise the head computes the whole rows. All
+  262,144 bounds of a row hold at once except with a probability of 2^-32.
+  Top-k needs no bounds: the screen computes the logits within 11.5
+  temperatures of the maximum (or down to the min-p threshold), and the whole
+  head runs if they do not prove the choice.
 - Up to 4 rows, idle DRAM time reads the next launch's weights into the
   last-level cache (`hip/nemochonk_prefetch.*`). This needs a hardware queue
   of its own for the side stream. The engine checks that once at load, logs
   `event=side_stream concurrent=true` or `false`, and with `false` decodes
   without the read-ahead (`nemochonk_nano.stream_queues_*`).
+- Decode reads each weight once a pass, so its launches load them past the
+  last-level cache (`LoadOnce`): there the pass keeps its activations, row
+  logs and the weights read ahead. Launches whose blocks share weights (more
+  rows than a block takes) load them plainly.
 - Every per-session kernel sees the rows of its own session only, so batched
   results equal serial ones byte for byte (`nemochonk_nano_batch_check`).
 - A verification leaves the recurrent state as before its rows and logs each
@@ -110,21 +131,35 @@ the loader narrows back exactly).
   `-ffp-contract=off`), CLIP mean and std. Pixels are bit-exact with
   mistral-common for PNG. JPEG decodes through Gufo's shared decoder, not
   libjpeg-turbo, so pixels differ by a few levels. Transparent PNGs are
-  composited over white with Pillow's arithmetic.
-- The encoder (`vision/nemochonk_vision_encoder.hip`) runs vLLM's BF16 graph:
-  hipBLASLt BF16 GEMMs with F32 accumulation and BF16 outputs (each shape
-  takes the heuristic's first workspace-free algorithm, so rows do not
-  depend on timing), vLLM's RMSNorm rounding with the residual add fused in,
-  interleaved 2D RoPE (rows on the first 32 pairs, columns on the rest), and
-  a WMMA online-softmax attention over the whole image in 32-key tiles (F32
-  exp2 softmax, BF16 probabilities).
+  composited over white with Pillow's arithmetic. A request's images are
+  decoded four at a time, and the host threads write an image's pixels where
+  the GPU reads them.
+- The encoder (`vision/nemochonk_vision_encoder.hip`) runs vLLM's graph with
+  the kernels of `vision/nemochonk_vision_kernels.hip`. The residual and the
+  sums of products are FP32; activations are FP16, and so are the weights,
+  exactly for BF16 values of 2^-17 and more. Each kernel ends in what the next
+  one needs: the projection of queries, keys and values turns them by the 2D
+  RoPE (rows on the first 32 pairs, columns on the rest), the gated layer
+  applies SiLU and the product, and attention with its softmax is one pass over
+  the keys.
+- The last layer's gated activations reach 67,912, above FP16's 65,504, so
+  they are stored times 2^-6 and `ffn_down`'s weights times 2^6
+  (`kGatedScale`).
+- The bits of a row do not depend on the images encoded with it, on yields or
+  on earlier cancelled encodes (`nemochonk_nano_vision_check --together`).
+  This is why a kernel has one tile shape for every number of rows.
+- Images of a pass are encoded together up to 8,192 patches. The work goes to
+  the GPU in batches of about 0.1 s, two in flight. A cancelled request stops
+  after the current batches. While other requests decode, the encoder waits
+  for each batch and lets their decode round run.
 - Prompts: `([IMG] * cols + [IMG_BREAK]) * rows` with the last token
   `[IMG_END]`; a user turn's single trailing image after text moves first
   (`_maybe_put_image_first`). Embeddings replace the `[IMG]` rows only,
   in the three HC streams and in the MTP head's embedding
   (`Session::SetInputRows`), so prompt passes may split an image.
 - The cache identity covers each image's position, grid and bytes' SHA-256
-  after the mmproj's GGUF identity. Encoder rows are cached by digest
+  after the mmproj's GGUF identity. Its version (`nemochonk-vision-v2`)
+  changes with the encoder's rows. Encoder rows are cached by digest
   (256 MiB) and encoded outside the engine lock on their own stream.
 
 ## Memory
@@ -143,7 +178,9 @@ the loader narrows back exactly).
 
 - With `--stream-experts`, `--expert-cache-bytes`, or, without either, when
   the resident model would leave less than 4 GiB of the memory its weights
-  come from (`expert_stream::DecideResidency`), `Engine::Load` uploads
+  come from (`expert_stream::DecideResidency`), or, where that is host memory
+  and the RAM prompt cache is on, less than the engine's scratch, the host
+  reserve and 256 MiB of cache (6.75 GiB), `Engine::Load` uploads
   everything but the trunk's routed experts (28 MoE blocks, 512 experts of
   3.2 MiB each, 48 GB) and creates a `gufo::expert_stream::Store` over the
   GGUF's `ffn_up_exps` / `ffn_down_exps` tensors (two pieces per expert).
@@ -163,7 +200,29 @@ the loader narrows back exactly).
   GEMM for prompt passes (down unpaired). Their results equal the resident
   kernels' bit for bit (`nemochonk_nano.stream_kernels`); the scale fold and
   the 2-bit exponent packing are off for streamed blocks.
-- Prompt passes stay at 4,096 rows: no wide scratch is reserved.
+- Decode prefetch (`Engine::OverlapExperts`): while a decode pass's misses are
+  read, the GPU runs the experts that are cached (the kernels skip slots whose
+  id is -1), adds their update and the shared expert's to a copy of the streams
+  (`HcPeek2Read`) and routes the next MoE block on it. That block's router
+  reads this block's output, not its own mixer's, so the prediction only lacks
+  the experts still being read and, one time in four, a block without experts
+  between the two. It names 90% of the next block's misses. The store reads
+  them behind this block's reads (`Policy::decode_prefetch_experts`). The
+  missed experts then run in a second launch; the combine is the same one, so
+  the results are too.
+- The cache starts with the experts of `expert_rank.inc`, ranked by their uses
+  on 19,700 tokens of chat (11 languages, code and mathematics)
+  and 17,500 of documentation. To regenerate it, record traces with
+  `NEMOCHONK_EXPERT_TRACE=PATH` and a cache that holds every expert, then run
+  `tools/expert_stream/rank_experts.py`.
+- A prompt pass reads nearly every uncached expert whatever its width, so
+  prompts over 4,096 tokens run in wider passes (`kStreamedWideRows`). The
+  expert cache gives back the memory their rows lack until the prompt ends
+  (`MapStreamedWide`). `PlanStreamedWidth` picks the width that reads the
+  fewest bytes, evicted experts included, or stays at 4,096 rows. Shared passes
+  have up to 8,192 rows. Without demand mapping passes stay at 4,096 rows.
+- Passes of 2,048 rows or more also read the next MoE block's uncached experts,
+  as many as half the prefetch stage holds (48), while the GPU runs this one.
 - Measurements: [BENCHMARKS.md](BENCHMARKS.md#streamed-experts) (speed) and
   [QUALITY.md](QUALITY.md#streamed-experts) (logits).
 

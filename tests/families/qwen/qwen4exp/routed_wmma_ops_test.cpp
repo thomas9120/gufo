@@ -4,10 +4,13 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <initializer_list>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -15,6 +18,7 @@
 
 #include "src/families/qwen/qwen4exp_engine/rocm/kernels.hpp"
 #include "src/runtime/hip/arch.hpp"
+#include "tests/families/qwen/qwen4exp/qwen4exp_test_ops.hpp"
 #include "tests/support/parallel_for.hpp"
 
 namespace q = gufo::models::qwen4exp::rocm;
@@ -997,6 +1001,183 @@ void CheckPairedMmq() {
     throw std::runtime_error("paired MMQ differs from separate projections");
 }
 
+/// The Q4_K experts of a prompt pass (RoutedInt8Q4K) against the mmq tiles and
+/// SwigluKernel, bit for bit: buckets of 0, 1, 15 to 17, 128, 129 and more
+/// rows, a zero row, and activations from tiny to large, for an mmq tile width.
+void CheckInt8Experts(std::uint32_t mmq_cols) {
+  constexpr std::uint32_t experts = 12, ff = 512, hidden = 1024, used = 2;
+  constexpr std::array<std::uint32_t, experts> sizes{0,  1,   15,  16, 17, 31,
+                                                     47, 128, 129, 2,  0,  270};
+  std::vector<std::int32_t> ids;
+  for (std::uint32_t e = 0; e < experts; ++e)
+    ids.insert(ids.end(), sizes[e], static_cast<std::int32_t>(e));
+  const auto slots = static_cast<std::uint32_t>(ids.size());
+  const std::uint32_t tokens = slots / used;
+  if (tokens * used != slots)
+    throw std::runtime_error("the bucket sizes must fill every slot");
+  // Slot s of the expert order goes to slot 263 s: a bucket's tokens lie apart.
+  std::vector<std::int32_t> mixed(slots);
+  for (std::uint32_t s = 0; s < slots; ++s)
+    mixed[s * std::uint64_t{263} % slots] = ids[s];
+  const auto gate = MakeQ4K(experts, ff, hidden, 11);
+  const auto up = MakeQ4K(experts, ff, hidden, 23);
+  const auto down = MakeQ4K(experts, hidden, ff, 31);
+  std::vector<float> x(std::size_t{tokens} * hidden);
+  std::uint32_t seed = 37;
+  for (std::uint32_t t = 0; t < tokens; ++t)
+    for (std::uint32_t i = 0; i < hidden; ++i)
+      x[t * hidden + i] = Uniform(&seed, t % 3 == 0   ? 0.01F
+                                         : t % 3 == 1 ? 2.0F
+                                                      : 60.0F);
+  std::fill_n(x.begin() + 5 * hidden, hidden, 0.0F);
+  std::vector<std::int32_t> tiles;
+  for (std::uint32_t e = 0; e < experts; ++e)
+    for (std::uint32_t j = 0; j * q::RoutedInt8TileRows(mmq_cols) < sizes[e];
+         ++j)
+      tiles.push_back(static_cast<std::int32_t>(e | (j << 16)));
+  auto* wg = Upload(gate.packed);
+  auto* wu = Upload(up.packed);
+  auto* wd = Upload(down.packed);
+  auto* dx = Upload(x);
+  auto* di = Upload(mixed);
+  auto* dt = Upload(tiles);
+  auto* bounds = Upload(std::vector<std::int32_t>(experts + 1));
+  auto* by_token = Upload(std::vector<std::int32_t>(slots));
+  auto* by_slot = Upload(std::vector<std::int32_t>(slots));
+  const std::vector<float> mid(std::size_t{slots} * ff, 7.0F);
+  const std::vector<float> wide(std::size_t{slots} * hidden, 7.0F);
+  auto* ref_mid = Upload(mid);
+  auto* ref_up = Upload(mid);
+  auto* ref_down = Upload(wide);
+  auto* got_mid = Upload(mid);
+  auto* got_down = Upload(wide);
+  auto* quantized = Upload(std::vector<std::uint8_t>(
+      std::max(std::size_t{tokens} * hidden, std::size_t{slots} * ff) / 128 *
+      144));
+  qwen4exp_mmq_set_routed_max_expert_rows(270);
+  qwen4exp_mmq_set_routed_tile_cols(static_cast<int>(mmq_cols));
+  if (qwen4exp_mmq_q4_K_moe_pair_unique(wg, wu, dx, di, ref_mid, ref_up, ff,
+                                        hidden, tokens, experts, used,
+                                        nullptr) != 0)
+    throw std::runtime_error("reference gate/up failed");
+  q::Swiglu(ref_mid, ref_up, mid.size(), nullptr);
+  if (qwen4exp_mmq_q4_K_moe_raw(wd, ref_mid, di, ref_down, hidden, ff, slots,
+                                experts, 1, nullptr) != 0)
+    throw std::runtime_error("reference down failed");
+  qwen4exp_mmq_set_routed_max_expert_rows(0);
+  qwen4exp_mmq_set_routed_tile_cols(0);
+  if (qwen4exp_mmq_routed_rows(di, bounds, by_token, by_slot, tokens, experts,
+                               used, nullptr) != 0)
+    throw std::runtime_error("routed rows failed");
+  const auto n_tiles = static_cast<std::uint32_t>(tiles.size());
+  if (qwen4exp_mmq_quantize_rows(dx, quantized, hidden, tokens, nullptr) != 0 ||
+      !q::RoutedInt8Q4K(wg, wu, quantized, dt, n_tiles, bounds, by_token,
+                        by_slot, got_mid, ff, hidden, mmq_cols, nullptr) ||
+      qwen4exp_mmq_quantize_rows(ref_mid, quantized, ff, slots, nullptr) != 0 ||
+      !q::RoutedInt8Q4K(wd, nullptr, quantized, dt, n_tiles, bounds, by_slot,
+                        by_slot, got_down, hidden, ff, mmq_cols, nullptr))
+    throw std::runtime_error("integer routed GEMM rejected the shape");
+  const auto same = [&](const std::vector<float>& a,
+                        const std::vector<float>& b, const char* what) {
+    std::size_t different = 0;
+    for (std::size_t i = 0; i < a.size(); ++i)
+      different += std::bit_cast<std::uint32_t>(a[i]) !=
+                   std::bit_cast<std::uint32_t>(b[i]);
+    if (different != 0)
+      throw std::runtime_error(std::string("integer routed ") + what +
+                               " differs from the mmq tiles in " +
+                               std::to_string(different) + " of " +
+                               std::to_string(a.size()) + " values, width " +
+                               std::to_string(mmq_cols));
+  };
+  same(Download(ref_mid, mid.size()), Download(got_mid, mid.size()), "SwiGLU");
+  same(Download(ref_down, wide.size()), Download(got_down, wide.size()),
+       "down");
+  for (void* pointer : std::initializer_list<void*>{
+           wg, wu, wd, dx, di, dt, bounds, by_token, by_slot, ref_mid, ref_up,
+           ref_down, got_mid, got_down, quantized})
+    CheckHip(hipFree(pointer), "integer experts free");
+}
+
+/// The Q8_0 experts of a prompt pass give a token the same bytes wherever it
+/// lies in its expert's bucket: in token order, reversed and shifted.
+void CheckQ8BucketPlace() {
+  constexpr std::uint32_t experts = 2, ff = 512, hidden = 2048;
+  constexpr std::uint32_t tokens = 301, padded = 304;
+  const auto gate = MakeQ8_0(experts, ff, hidden, 41);
+  const auto up = MakeQ8_0(experts, ff, hidden, 43);
+  const auto down = MakeQ8_0(experts, hidden, ff, 47);
+  std::vector<__half> x(std::size_t{tokens} * hidden);
+  std::uint32_t seed = 53;
+  for (std::uint32_t t = 0; t < tokens; ++t)
+    for (std::uint32_t i = 0; i < hidden; ++i)
+      x[t * hidden + i] = __float2half(Uniform(&seed, t % 3 == 0   ? 0.01F
+                                                      : t % 3 == 1 ? 2.0F
+                                                                   : 60.0F));
+  std::vector<std::int32_t> tiles;
+  for (std::int32_t e = 0; e < std::int32_t{experts}; ++e)
+    for (std::int32_t j = 0; j * 128 < std::int32_t{tokens}; ++j)
+      tiles.push_back(e | (j << 16));
+  const auto n_tiles = static_cast<std::uint32_t>(tiles.size());
+  auto* wg = Upload(gate.packed);
+  auto* wu = Upload(up.packed);
+  auto* wd = Upload(down.packed);
+  auto* dx = Upload(x);
+  auto* dt = Upload(tiles);
+  auto* bounds =
+      Upload(std::vector<std::int32_t>{0, padded, std::int32_t{2 * padded}});
+  std::vector<__half> first_mid;
+  std::vector<__half> first_down;
+  for (const int order : {0, 1, 2}) {
+    std::vector<std::int32_t> by_token(2 * padded, -1);
+    std::vector<std::int32_t> by_slot(2 * padded, -1);
+    for (std::uint32_t e = 0; e < experts; ++e)
+      for (std::uint32_t t = 0; t < tokens; ++t) {
+        const auto at = order == 0   ? t
+                        : order == 1 ? tokens - 1 - t
+                                     : (t + 37) % tokens;
+        by_token[e * padded + at] = static_cast<std::int32_t>(t);
+        by_slot[e * padded + at] = static_cast<std::int32_t>(2 * t + e);
+      }
+    auto* rows_token = Upload(by_token);
+    auto* rows_slot = Upload(by_slot);
+    auto* in_place = Upload(std::vector<__half>(std::size_t{2} * padded * ff));
+    auto* mid = Upload(std::vector<__half>(std::size_t{2} * tokens * ff));
+    auto* out = Upload(std::vector<__half>(std::size_t{2} * tokens * hidden));
+    const auto type = q::WeightType::kQ8_0;
+    if (!q::RoutedGatedF16Gemm(wg, wu, type, dx, dt, n_tiles, bounds,
+                               rows_token, rows_slot, mid, ff, hidden,
+                               nullptr) ||
+        !q::RoutedGatedF16Gemm(wg, wu, type, dx, dt, n_tiles, bounds,
+                               rows_token, nullptr, in_place, ff, hidden,
+                               nullptr) ||
+        !q::RoutedF16Gemm(wd, type, in_place, dt, n_tiles, 128, bounds, nullptr,
+                          rows_slot, nullptr, nullptr, out, hidden, ff,
+                          nullptr))
+      throw std::runtime_error("Q8_0 bucket place launch rejected the shape");
+    const auto got_mid = Download(mid, std::size_t{2} * tokens * ff);
+    const auto got_down = Download(out, std::size_t{2} * tokens * hidden);
+    if (order == 0) {
+      first_mid = got_mid;
+      first_down = got_down;
+      if (std::all_of(got_down.begin(), got_down.end(),
+                      [](__half v) { return __half2float(v) == 0.0F; }))
+        throw std::runtime_error("Q8_0 bucket place wrote no rows");
+    } else if (std::memcmp(first_mid.data(), got_mid.data(),
+                           got_mid.size() * sizeof(__half)) != 0 ||
+               std::memcmp(first_down.data(), got_down.data(),
+                           got_down.size() * sizeof(__half)) != 0) {
+      throw std::runtime_error("a Q8_0 expert row depends on its bucket place");
+    }
+    for (void* pointer : std::initializer_list<void*>{rows_token, rows_slot,
+                                                      in_place, mid, out})
+      CheckHip(hipFree(pointer), "Q8_0 bucket place free");
+  }
+  std::cout << "Q8_0 experts: same bytes in three bucket orders\n";
+  for (void* pointer : std::initializer_list<void*>{wg, wu, wd, dx, dt, bounds})
+    CheckHip(hipFree(pointer), "Q8_0 bucket place free");
+}
+
 /// Decode-shaped gated experts (640 x 2560, top-10 of 32): a multi-token
 /// launch must equal one launch per token bit for bit, with and without
 /// caller-quantized rows, because a batched decode cycle and an isolated
@@ -1116,7 +1297,7 @@ void CheckWideQ8Routing() {
 /// launch bit for bit, whatever batch it shares, or the text of a request
 /// would depend on its neighbours and on its own draft lengths.
 void CheckGatedWideShape() {
-  constexpr int experts = 64, rows = 512, cols = 2048, used = 8, tokens = 32;
+  constexpr int experts = 64, rows = 512, cols = 2048, used = 8, tokens = 128;
   for (const auto type : {q::WeightType::kQ4_K, q::WeightType::kQ5_K}) {
     const auto a = type == q::WeightType::kQ4_K
                        ? MakeQ4K(experts, rows, cols, 303)
@@ -1150,7 +1331,7 @@ void CheckGatedWideShape() {
               experts, used, nullptr))
         throw std::runtime_error("single-token gated launch failed");
     const auto reference = Download(single, count);
-    for (const int n : {2, 3, 4, 5, 6, 7, 8, 9, 12, 16, 24, 32}) {
+    for (const int n : {2, 3, 4, 5, 6, 7, 8, 9, 12, 16, 24, 32, 64, 65, 128}) {
       CheckHip(hipMemset(batch, 0xff, count * sizeof(float)), "hipMemset");
       if (qwen4exp_mmq_moe_gated_vec(static_cast<int>(type), wa, wb, dx, di,
                                      batch, rows, cols, n, experts, used,
@@ -1171,7 +1352,7 @@ void CheckGatedWideShape() {
       }
     }
     std::cout << TypeName(type)
-              << " gated 512x2048 top-8: 2..32 tokens equal per-token "
+              << " gated 512x2048 top-8: 2..128 tokens equal per-token "
                  "launches\n";
     for (void* p : {static_cast<void*>(wa), static_cast<void*>(wb),
                     static_cast<void*>(dx), static_cast<void*>(di),
@@ -1939,12 +2120,13 @@ void CheckMaskedDown() {
 
 /// One token's gate/up launch that also quantizes the down input
 /// (qwen4exp_mmq_moe_gated_down_vec) against the separate gate/up and down
-/// launches, bit for bit, at Qwen4-35B-A3B's shapes for every down format.
-bool CheckFusedDownInput() {
+/// launches, bit for bit, at Qwen4-35B-A3B's shapes for every down format; all
+/// Q8_0 takes the one-launch route. `unused`: a slot without an expert.
+bool CheckFusedDownInput(bool unused) {
   constexpr int experts = 32, used = 8, ff = 512, hidden = 2048;
   bool ok = true;
-  for (const auto gate_type :
-       {q::WeightType::kQ4_K, q::WeightType::kQ5_K, q::WeightType::kQ6_K}) {
+  for (const auto gate_type : {q::WeightType::kQ4_K, q::WeightType::kQ5_K,
+                               q::WeightType::kQ6_K, q::WeightType::kQ8_0}) {
     for (const auto down_type :
          {q::WeightType::kQ5_K, q::WeightType::kQ6_K, q::WeightType::kQ8_0}) {
       const auto gate = MakePacked(gate_type, experts, ff, hidden, 0x6A7E);
@@ -1957,6 +2139,8 @@ bool CheckFusedDownInput() {
       std::vector<std::int32_t> ids(used);
       for (int i = 0; i < used; ++i)
         ids[i] = static_cast<std::int32_t>((7 * i + 5) % experts);
+      if (unused)
+        ids[3] = -1;
       auto* dg = Upload(gate);
       auto* du = Upload(up);
       auto* dd = Upload(down);
@@ -1986,7 +2170,7 @@ bool CheckFusedDownInput() {
         if (qwen4exp_mmq_moe_gated_down_vec(
                 static_cast<int>(gate_type), dg, du, xq, di, g_fused,
                 static_cast<int>(down_type), dd, d_fused, ff, hidden, experts,
-                used, counters, nullptr) != 0)
+                used, 1, counters, nullptr) != 0)
           throw std::runtime_error("fused routed launch failed");
       }
       CheckHip(hipDeviceSynchronize(), "fused routed launches");
@@ -2008,7 +2192,7 @@ bool CheckFusedDownInput() {
       // Catch-up keeps the second of two rows. Its Q5_K experts must also
       // match the grouped route, whether the other row shares them or not.
       if (gate_type == q::WeightType::kQ5_K &&
-          down_type == q::WeightType::kQ5_K) {
+          down_type == q::WeightType::kQ5_K && !unused) {
         auto pair = x;
         pair.insert(pair.begin(), hidden, 0.0F);
         auto* inputs = Upload(pair);
@@ -2052,6 +2236,359 @@ bool CheckFusedDownInput() {
   return ok;
 }
 
+/// Several tokens' experts in one launch (qwen4exp_mmq_moe_gated_down_vec at
+/// 1-8 rows) against the separate gate/up and down launches, bit for bit:
+/// with experts all different, some shared, all shared, one named twice by a
+/// token, and slots without an expert.
+bool CheckOneLaunchExperts(q::WeightType gate_type, q::WeightType down_type,
+                           int used, int hidden, int ff) {
+  constexpr int experts = 96;
+  const int widest = down_type == q::WeightType::kQ8_0 ? 8 : 5;
+  const int type = static_cast<int>(gate_type);
+  const int down = static_cast<int>(down_type);
+  const auto name =
+      std::string(TypeName(gate_type)) + "/" + TypeName(down_type);
+  if (!qwen4exp_mmq_moe_one_launch(static_cast<int>(q::WeightType::kQ8_0),
+                                   static_cast<int>(q::WeightType::kQ8_0), 512,
+                                   2048, 8, 1))
+    return true;  // not Strix Halo
+  for (int tokens = 1; tokens <= widest + 1; ++tokens)
+    if (qwen4exp_mmq_moe_one_launch(type, down, ff, hidden, used, tokens) !=
+        (tokens <= widest))
+      throw std::runtime_error(name + " one-launch experts at wrong widths");
+  auto* dg = Upload(MakePacked(gate_type, experts, ff, hidden, 0x6A7F));
+  auto* du = Upload(MakePacked(gate_type, experts, ff, hidden, 0x0B0C));
+  auto* dd = Upload(MakePacked(down_type, experts, hidden, ff, 0xD0E2));
+  std::uint32_t state = 0xF05EEU;
+  std::vector<float> x(widest * hidden);
+  for (float& v : x)
+    v = Uniform(&state, 2.0F);
+  auto* dx = Upload(x);
+  const int counter_words = used * ff / 32;
+  auto* counters = Upload(std::vector<std::uint32_t>(counter_words, 0));
+  bool ok = true;
+  enum class Mix { kDistinct, kShared, kSame, kRepeated, kMissing };
+  for (int tokens = 1; tokens <= widest; ++tokens)
+    for (const Mix mix : {Mix::kDistinct, Mix::kShared, Mix::kSame,
+                          Mix::kRepeated, Mix::kMissing}) {
+      const int slots = tokens * used;
+      std::vector<std::int32_t> ids(slots);
+      for (int s = 0; s < slots; ++s) {
+        const int t = s / used, e = s % used;
+        // 5 is prime to 96: distinct over 80 slots.
+        const int distinct = (5 * s + 3) % experts;
+        ids[s] = mix == Mix::kSame || (mix == Mix::kShared && (e + t) % 3 == 0)
+                     ? (5 * e + 3) % experts
+                     : distinct;
+      }
+      if (mix == Mix::kRepeated)
+        ids[slots - 1] = ids[slots - 5];
+      if (mix == Mix::kMissing) {
+        ids[2] = -1;
+        ids[slots - 1] = -1;
+        for (int e = 0; tokens > 2 && e < used; ++e)
+          ids[used + e] = -1;
+      }
+      auto* di = Upload(ids);
+      void* xq = nullptr;
+      CheckHip(hipMalloc(&xq, qwen4exp_mmq_q8_1_bytes(tokens, hidden)),
+               "one-launch input allocation");
+      if (qwen4exp_mmq_quantize_q8_1(dx, xq, tokens, hidden, nullptr) != 0)
+        throw std::runtime_error("activation quantization failed");
+      const std::vector<float> poison_g(slots * ff, -3.0F),
+          poison_d(slots * hidden, -3.0F);
+      auto* g_ref = Upload(poison_g);
+      auto* d_ref = Upload(poison_d);
+      auto* g_one = Upload(poison_g);
+      auto* d_one = Upload(poison_d);
+      if (qwen4exp_mmq_moe_gated_vec_preq(type, dg, du, xq, di, g_ref, ff,
+                                          hidden, tokens, experts, used,
+                                          nullptr) != 0 ||
+          qwen4exp_mmq_moe_vec(down, dd, g_ref, di, d_ref, hidden, ff, slots,
+                               experts, 1, nullptr) != 0)
+        throw std::runtime_error("separate routed launches failed");
+      // Twice: the first launch must leave its counters zero again.
+      for (int round = 0; round < 2; ++round)
+        if (qwen4exp_mmq_moe_gated_down_vec(
+                type, dg, du, xq, di, g_one, down, dd, d_one, ff, hidden,
+                experts, used, tokens, counters, nullptr) != 0)
+          throw std::runtime_error("one-launch experts failed");
+      CheckHip(hipDeviceSynchronize(), "one-launch experts");
+      const auto same = [](float* a, float* b, int n) {
+        const auto l = Download(a, n), r = Download(b, n);
+        return std::memcmp(l.data(), r.data(), l.size() * sizeof(float)) == 0;
+      };
+      const bool same_g = same(g_ref, g_one, slots * ff);
+      const bool same_d = same(d_ref, d_one, slots * hidden);
+      const auto left = Download(counters, counter_words);
+      const bool cleared =
+          std::all_of(left.begin(), left.end(), [](auto c) { return c == 0; });
+      if (!same_g || !same_d || !cleared)
+        std::cerr << name << " one-launch experts, " << tokens
+                  << " tokens, mix " << static_cast<int>(mix) << ": gate/up "
+                  << (same_g ? "same" : "differs") << ", down "
+                  << (same_d ? "same" : "differs") << ", counters "
+                  << (cleared ? "zero" : "left set") << '\n';
+      ok = same_g && same_d && cleared && ok;
+      for (void* p : {static_cast<void*>(di), xq, static_cast<void*>(g_ref),
+                      static_cast<void*>(d_ref), static_cast<void*>(g_one),
+                      static_cast<void*>(d_one)})
+        CheckHip(hipFree(p), "one-launch case free");
+    }
+  for (void* p :
+       {static_cast<void*>(dg), static_cast<void*>(du), static_cast<void*>(dd),
+        static_cast<void*>(dx), static_cast<void*>(counters)})
+    CheckHip(hipFree(p), "one-launch experts free");
+  return ok;
+}
+
+/// Every pair of formats in the supported artifacts, at the shapes they come
+/// in: Qwen4-35B-A3B's UD-Q4_K_XL, draft block and UD-Q8_K_XL, then
+/// Qwen3.8-Flash-Next's UD-Q4_K_XL and draft block.
+bool CheckOneLaunchExperts() {
+  using enum q::WeightType;
+  bool ok = true;
+  for (const auto [gate, down] : {std::pair{kQ4_K, kQ5_K},
+                                  {kQ4_K, kQ6_K},
+                                  {kQ5_K, kQ6_K},
+                                  {kQ5_K, kQ5_K},
+                                  {kQ8_0, kQ8_0}})
+    ok = CheckOneLaunchExperts(gate, down, 8, 2048, 512) && ok;
+  for (const auto [gate, down] : {std::pair{kQ4_K, kQ5_1},
+                                  {kQ4_K, kQ8_0},
+                                  {kQ5_K, kQ8_0},
+                                  {kQ8_0, kQ8_0}})
+    ok = CheckOneLaunchExperts(gate, down, 10, 2560, 640) && ok;
+  return ok;
+}
+
+/// One token's shared expert in one launch against the gated projection, the
+/// quantization and the down projection.
+bool CheckSharedExpert(int hidden, int ff) {
+  if (!qwen4exp_mmq_shared_one_launch(ff, hidden))
+    return true;  // not Strix Halo
+  const auto q8 = q::WeightType::kQ8_0;
+  auto* gate = Upload(MakePacked(q8, 1, ff, hidden, 0x5A1));
+  auto* up = Upload(MakePacked(q8, 1, ff, hidden, 0x5A2));
+  auto* down = Upload(MakePacked(q8, 1, hidden, ff, 0x5A3));
+  auto* counters = Upload(std::vector<std::uint32_t>(512, 0));
+  auto* g_ref = Upload(std::vector<float>(ff, -3.0F));
+  auto* g_one = Upload(std::vector<float>(ff, -3.0F));
+  auto* d_ref = Upload(std::vector<float>(hidden, -3.0F));
+  auto* d_one = Upload(std::vector<float>(hidden, -3.0F));
+  void *xq = nullptr, *yq = nullptr;
+  CheckHip(hipMalloc(&xq, qwen4exp_mmq_q8_1_bytes(1, hidden)), "input");
+  CheckHip(hipMalloc(&yq, qwen4exp_mmq_q8_1_bytes(1, ff)), "down input");
+  std::uint32_t state = 0x5A4EU + hidden;
+  bool ok = true;
+  // The counters must be zero again for the next of these.
+  for (int round = 0; round < 4; ++round) {
+    std::vector<float> x(hidden);
+    for (float& v : x)
+      v = Uniform(&state, 2.0F);
+    auto* dx = Upload(x);
+    if (qwen4exp_mmq_quantize_q8_1(dx, xq, 1, hidden, nullptr) != 0 ||
+        qwen4exp_mmq_q8_0_dense_vec_preq(up, gate, xq, g_ref, ff, 1, hidden,
+                                         nullptr) != 0 ||
+        qwen4exp_mmq_quantize_q8_1(g_ref, yq, 1, ff, nullptr) != 0 ||
+        qwen4exp_mmq_q8_0_dense_vec_preq(down, nullptr, yq, d_ref, hidden, 1,
+                                         ff, nullptr) != 0 ||
+        qwen4exp_mmq_shared_expert_vec(gate, up, down, xq, g_one, d_one, ff,
+                                       hidden, counters, nullptr) != 0)
+      throw std::runtime_error("shared expert launch failed");
+    const auto same = [](float* a, float* b, int n) {
+      const auto l = Download(a, n), r = Download(b, n);
+      return std::memcmp(l.data(), r.data(), l.size() * sizeof(float)) == 0;
+    };
+    if (!same(g_ref, g_one, ff) || !same(d_ref, d_one, hidden)) {
+      std::fprintf(stderr,
+                   "shared expert %dx%d, round %d: SwiGLU %s, down %s\n", ff,
+                   hidden, round, same(g_ref, g_one, ff) ? "same" : "differ",
+                   same(d_ref, d_one, hidden) ? "same" : "differ");
+      ok = false;
+    }
+    CheckHip(hipFree(dx), "free");
+  }
+  for (void* p : {static_cast<void*>(gate), static_cast<void*>(up),
+                  static_cast<void*>(down), static_cast<void*>(counters),
+                  static_cast<void*>(g_ref), static_cast<void*>(g_one),
+                  static_cast<void*>(d_ref), static_cast<void*>(d_one), xq, yq})
+    CheckHip(hipFree(p), "free");
+  return ok;
+}
+
+/// The one-launch experts while another launch holds most of the GPU, as a
+/// second process does. Most of their workgroups can only start once others
+/// have ended, so none may wait for one that has not started.
+bool CheckExpertsBesideWork(q::WeightType gate_type, q::WeightType down_type,
+                            int used, int hidden, int ff, int tokens) {
+  constexpr int experts = 96;
+  const int type = static_cast<int>(gate_type);
+  const int down = static_cast<int>(down_type);
+  const bool shared = used == 1;
+  if (!(shared ? qwen4exp_mmq_shared_one_launch(ff, hidden)
+               : qwen4exp_mmq_moe_one_launch(type, down, ff, hidden, used,
+                                             tokens)))
+    return true;  // not Strix Halo
+  auto* dg = Upload(MakePacked(gate_type, experts, ff, hidden, 0x6A7F));
+  auto* du = Upload(MakePacked(gate_type, experts, ff, hidden, 0x0B0C));
+  auto* dd = Upload(MakePacked(down_type, experts, hidden, ff, 0xD0E2));
+  std::uint32_t state = 0xF05EEU;
+  std::vector<float> x(tokens * hidden);
+  for (float& v : x)
+    v = Uniform(&state, 2.0F);
+  auto* dx = Upload(x);
+  const int slots = tokens * used;
+  std::vector<std::int32_t> ids(slots);
+  for (int s = 0; s < slots; ++s)
+    ids[s] = shared ? 0 : (5 * s + 3) % experts;
+  auto* di = Upload(ids);
+  auto* counters =
+      Upload(std::vector<std::uint32_t>(std::max(512, used * ff / 32), 0));
+  void* xq = nullptr;
+  CheckHip(hipMalloc(&xq, qwen4exp_mmq_q8_1_bytes(tokens, hidden)), "input");
+  if (qwen4exp_mmq_quantize_q8_1(dx, xq, tokens, hidden, nullptr) != 0)
+    throw std::runtime_error("activation quantization failed");
+  auto* g = Upload(std::vector<float>(slots * ff, -3.0F));
+  auto* alone = Upload(std::vector<float>(slots * hidden, -3.0F));
+  auto* beside = Upload(std::vector<float>(slots * hidden, -5.0F));
+  hipStream_t main = nullptr, other = nullptr;
+  CheckHip(hipStreamCreate(&main), "stream");
+  CheckHip(hipStreamCreate(&other), "stream");
+  const auto launch = [&](float* out) {
+    if ((shared ? qwen4exp_mmq_shared_expert_vec(dg, du, dd, xq, g, out, ff,
+                                                 hidden, counters, main)
+                : qwen4exp_mmq_moe_gated_down_vec(
+                      type, dg, du, xq, di, g, down, dd, out, ff, hidden,
+                      experts, used, tokens, counters, main)) != 0)
+      throw std::runtime_error("one-launch experts failed");
+  };
+  launch(alone);
+  CheckHip(hipDeviceSynchronize(), "one-launch experts");
+  std::uint32_t* words = nullptr;
+  CheckHip(hipHostMalloc(&words, 2 * sizeof(*words), hipHostMallocCoherent),
+           "words");
+  words[0] = 1;
+  words[1] = 0;
+  // Two of these fill a workgroup processor: two of 20 stay free.
+  constexpr std::uint32_t kBlocks = 36;
+  q::testing::OccupyGpu(kBlocks, &words[0], &words[1], 200'000'000, other);
+  const auto now = [] { return std::chrono::steady_clock::now(); };
+  const auto begin = now();
+  while (__atomic_load_n(&words[1], __ATOMIC_ACQUIRE) < kBlocks &&
+         now() - begin < std::chrono::seconds(1)) {
+  }
+  const bool occupied = __atomic_load_n(&words[1], __ATOMIC_ACQUIRE) == kBlocks;
+  launch(beside);
+  const auto queued = now();
+  while (hipStreamQuery(main) == hipErrorNotReady &&
+         now() - queued < std::chrono::milliseconds(500)) {
+  }
+  const bool ended = hipStreamQuery(main) == hipSuccess;
+  __atomic_store_n(&words[0], 0U, __ATOMIC_RELEASE);
+  CheckHip(hipDeviceSynchronize(), "experts beside other work");
+  const auto l = Download(alone, slots * hidden),
+             r = Download(beside, slots * hidden);
+  const bool same =
+      std::memcmp(l.data(), r.data(), l.size() * sizeof(float)) == 0;
+  if (!occupied || !ended || !same)
+    std::cerr << TypeName(gate_type) << "/" << TypeName(down_type) << ", "
+              << used << " experts of " << tokens << " tokens beside other work"
+              << (occupied ? "" : ": the GPU was not occupied")
+              << (ended ? "" : ": waits for workgroups that cannot start")
+              << (same ? "" : ": the outputs differ") << '\n';
+  CheckHip(hipStreamDestroy(main), "stream");
+  CheckHip(hipStreamDestroy(other), "stream");
+  CheckHip(hipHostFree(words), "words");
+  for (void* p :
+       {static_cast<void*>(dg), static_cast<void*>(du), static_cast<void*>(dd),
+        static_cast<void*>(dx), static_cast<void*>(di),
+        static_cast<void*>(counters), xq, static_cast<void*>(g),
+        static_cast<void*>(alone), static_cast<void*>(beside)})
+    CheckHip(hipFree(p), "free");
+  return occupied && ended && same;
+}
+
+bool CheckExpertsBesideWork() {
+  using enum q::WeightType;
+  bool ok = true;
+  for (const int tokens : {1, 5}) {
+    ok = CheckExpertsBesideWork(kQ4_K, kQ5_K, 8, 2048, 512, tokens) && ok;
+    ok = CheckExpertsBesideWork(kQ8_0, kQ8_0, 8, 2048, 512, tokens) && ok;
+    ok = CheckExpertsBesideWork(kQ4_K, kQ5_1, 10, 2560, 640, tokens) && ok;
+    ok = CheckExpertsBesideWork(kQ4_K, kQ8_0, 10, 2560, 640, tokens) && ok;
+  }
+  ok = CheckExpertsBesideWork(kQ8_0, kQ8_0, 1, 2048, 512, 1) && ok;
+  return CheckExpertsBesideWork(kQ8_0, kQ8_0, 1, 2560, 640, 1) && ok;
+}
+
+/// Whole Q8_0 projections of one to eight token rows, whose waves stay for the
+/// launch where that is faster, against slices of 128 rows, which take a wave
+/// per row: every row's bits, with and without a progress counter.
+bool CheckStayingDense(int rows, int columns) {
+  constexpr int widest = 8, slice = 128;
+  const std::size_t row_bytes = std::size_t(columns) / 32 * 34;
+  std::uint32_t state = 0x57A7U + rows + columns;
+  std::vector<std::uint8_t> weights(rows * row_bytes);
+  for (std::size_t block = 0; block < weights.size(); block += 34) {
+    const __half scale = __float2half(Uniform(&state, 0.01F));
+    std::memcpy(&weights[block], &scale, 2);
+    for (int i = 0; i < 32; ++i)
+      weights[block + 2 + i] =
+          static_cast<std::uint8_t>(static_cast<int>(Uniform(&state, 127.0F)));
+  }
+  std::vector<float> x(widest * columns);
+  for (float& v : x)
+    v = Uniform(&state, 2.0F);
+  auto* dw = Upload(weights);
+  auto* dx = Upload(x);
+  auto* words = Upload(std::vector<std::uint32_t>(2, 0));
+  void* xq = nullptr;
+  CheckHip(hipMalloc(&xq, qwen4exp_mmq_q8_1_bytes(widest, columns)), "input");
+  bool ok = true;
+  for (int tokens = 1; tokens <= widest; ++tokens) {
+    if (qwen4exp_mmq_quantize_q8_1(dx, xq, tokens, columns, nullptr) != 0)
+      throw std::runtime_error("activation quantization failed");
+    std::vector<float> expected(tokens * rows);
+    auto* part = Upload(std::vector<float>(tokens * slice, -3.0F));
+    for (int first = 0; first < rows; first += slice) {
+      if (qwen4exp_mmq_q8_0_dense_vec_preq(dw + first * row_bytes, nullptr, xq,
+                                           part, slice, tokens, columns,
+                                           nullptr) != 0)
+        throw std::runtime_error("sliced projection failed");
+      const auto values = Download(part, tokens * slice);
+      for (int t = 0; t < tokens; ++t)
+        std::copy_n(values.begin() + t * slice, slice,
+                    expected.begin() + t * rows + first);
+    }
+    auto* whole = Upload(std::vector<float>(tokens * rows, -3.0F));
+    // A counter starts at zero, as every step resets it.
+    for (const bool counted : {false, true}) {
+      CheckHip(hipMemset(whole, 0xFF, sizeof(float) * tokens * rows), "clear");
+      qwen4exp_mmq_progress progress{words, 1, words + 1, 0};
+      if (qwen4exp_mmq_q8_0_dense_vec_preq(dw, nullptr, xq, whole, rows, tokens,
+                                           columns, nullptr,
+                                           counted ? &progress : nullptr) != 0)
+        throw std::runtime_error("whole projection failed");
+      const auto actual = Download(whole, tokens * rows);
+      if (std::memcmp(actual.data(), expected.data(),
+                      actual.size() * sizeof(float)) != 0) {
+        std::fprintf(stderr, "Q8_0 %dx%d, %d tokens%s: rows differ\n", rows,
+                     columns, tokens, counted ? ", counted" : "");
+        ok = false;
+      }
+      if (counted)
+        CheckHip(hipMemset(words, 0, 2 * sizeof(std::uint32_t)), "words");
+    }
+    CheckHip(hipFree(part), "free");
+    CheckHip(hipFree(whole), "free");
+  }
+  for (void* p : {static_cast<void*>(dw), static_cast<void*>(dx),
+                  static_cast<void*>(words), xq})
+    CheckHip(hipFree(p), "free");
+  return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -2081,14 +2618,31 @@ int main() {
     if (!CheckQ6KGateUp())
       throw std::runtime_error("Q6_K gate/up vector routes failed");
     CheckMaskedDown();
-    if (!CheckFusedDownInput())
+    if (!CheckFusedDownInput(false) || !CheckFusedDownInput(true) ||
+        !CheckOneLaunchExperts())
       throw std::runtime_error(
           "fused down input differs from separate launches");
+    bool dense = true;
+    for (const auto [rows, columns] : {std::pair{12288, 2048},
+                                       {9216, 2048},
+                                       {2048, 4096},
+                                       {16384, 2560},
+                                       {2560, 6144}})
+      dense = CheckStayingDense(rows, columns) && dense;
+    if (!dense)
+      throw std::runtime_error("whole Q8_0 projections differ from slices");
+    if (!CheckSharedExpert(2048, 512) || !CheckSharedExpert(2560, 640))
+      throw std::runtime_error("the one-launch shared expert differs");
+    if (!CheckExpertsBesideWork())
+      throw std::runtime_error("one-launch experts beside other work");
     ReportVectorAccuracy();
     CheckVectorGrouping(VectorShape::kGate);
     CheckVectorGrouping(VectorShape::kNarrowGate);
     CheckVectorGrouping(VectorShape::kDown);
     CheckPairedMmq();
+    for (const std::uint32_t mmq_cols : {16U, 32U, 48U, 64U, 80U})
+      CheckInt8Experts(mmq_cols);
+    CheckQ8BucketPlace();
     bool ok = true;
     // Gate/up view: 64 experts, top-10, 640 x 2560 Q4_K.
     ok = Ok(Run(q::WeightType::kQ4_K, 300, 10, 64, 640, 2560, 0x1234ABCDU)) &&

@@ -17,6 +17,8 @@
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -145,6 +147,12 @@ struct Runner {
           std::pair{" last=", request.last_frame_path}})
       if (!path.empty())
         out << name << path.filename().string() << ':' << fs::file_size(path);
+    if (!p.aspect_ratio.empty())
+      out << " ratio=" << p.aspect_ratio;
+    for (const auto& path : request.reference_paths)
+      out << ' ' << path.filename().string() << ':' << fs::file_size(path);
+    for (const auto& lora : request.loras)
+      out << " lora=" << lora.path.string() << '@' << lora.strength;
     const std::scoped_lock lock(mutex);
     seen += out.str() + '\n';
   }
@@ -164,7 +172,8 @@ struct Runner {
 
 /// A video service with counted IDs and a set clock.
 struct Bench {
-  explicit Bench(const fs::path& root, std::size_t capacity = 1, int first = 0)
+  explicit Bench(const fs::path& root, std::size_t capacity = 1, int first = 0,
+                 std::vector<ext::VideoLora> loras = {})
       : next(first),
         service(std::make_shared<server::VideoJobService>(
             server::VideoJobServiceOptions{
@@ -184,6 +193,7 @@ struct Bench {
                       return runner.Run(request, cancelled, progress, opaque,
                                         error);
                     },
+                .loras = std::move(loras),
             })),
         served(Make({.video = service})) {}
 
@@ -328,7 +338,7 @@ void Options(const fs::path& base) {
                                       "[]",
                                       "{}",
                                       R"({"unknown":1})",
-                                      R"({"steps":4,"preset":"fast"})",
+                                      R"({"evaluations":4,"preset":"fast"})",
                                       R"({"preset":null})",
                                       R"({"preset":1})",
                                       R"({"preset":""})",
@@ -440,6 +450,121 @@ void Keyframes(const fs::path& base) {
   both("a bad preset first", cut, cut, R"(,"gufo":{"preset":"none"})");
   both("a bad duration first", cut, cut, R"(,"gufo":{"frames":5})");
   bench.Seen();
+}
+
+/// What the model says of the references of a request: one that starts with
+/// "bad" is refused.
+bool CheckReferences(const ext::VideoRequest& request, std::string* error) {
+  for (std::size_t i = 0; i < request.reference_paths.size(); ++i) {
+    std::ifstream file(request.reference_paths[i], std::ios::binary);
+    std::string start(3, '\0');
+    file.read(start.data(), 3);
+    if (start == "bad") {
+      *error = "reference " + std::to_string(i + 1) + " is a \"bad\" clip";
+      return false;
+    }
+  }
+  return true;
+}
+
+/// How long the only reference that starts with "sound" is; one second is too
+/// short for a video.
+std::optional<std::string> ReferenceSeconds(std::span<const fs::path> paths,
+                                            std::string* error) {
+  std::string seconds;
+  for (const auto& path : paths) {
+    std::ifstream file(path, std::ios::binary);
+    std::string kind;
+    std::string length;
+    if (!(file >> kind >> length) || kind != "sound")
+      continue;
+    if (length == "1") {
+      *error = "a sound of 1 second";
+      return std::nullopt;
+    }
+    seconds = seconds.empty() ? length : "";
+  }
+  return seconds;
+}
+
+void References(const fs::path& base) {
+  Section("references");
+  const auto registered = *ext::FindVideoProvider("minimax-h3");
+  auto provider = registered;
+  provider.check_references = CheckReferences;
+  provider.reference_seconds = ReferenceSeconds;
+  ext::RegisterVideoProvider(provider);
+  Bench bench(base / "references", 1000);
+  const std::string image = '"' + DataUrl("image/png", Png()) + '"';
+  const std::string movie = '"' + DataUrl("VIDEO/mp4", "a movie") + '"';
+  const std::string sound = '"' + DataUrl("audio/wav", "sound") + '"';
+  const std::string bad = '"' + DataUrl("video/mp4", "bad movie") + '"';
+  const auto ask = [&](std::string_view name, const std::string& references,
+                       std::string_view rest = {}) {
+    bench.Post(name, R"({"model":"minimax-h3","prompt":"x","seconds":5,)"
+                     R"("references":)" +
+                         references + std::string(rest) + "}");
+  };
+  ask("one of each", '[' + image + ',' + movie + ',' + sound + ']');
+  ask("none", "[]");
+  ask("no list", image);
+  ask("a bad one", '[' + sound + ',' + bad + ']');
+  ask("a link", R"(["https://127.0.0.1:1/a.mp4"])");
+  ask("a number", '[' + image + ",1]");
+  ask("another type", '[' + image + ",\"" + DataUrl("text/plain", "x") + "\"]");
+  ask("not base64", R"(["data:video/mp4,abc"])");
+  ask("beside a keyframe", '[' + image + ']', R"(,"last_frame":)" + image);
+  ask("a bad preset first", '[' + bad + ']', R"(,"gufo":{"preset":"none"})");
+  std::string many = image;
+  for (int i = 0; i < 12; ++i)
+    many += ',' + image;
+  ask("too many", '[' + many + ']');
+  const std::vector<std::array<std::string, 3>> fields = {
+      {"model", "minimax-h3", ""}, {"prompt", "x", ""}, {"seconds", "5", ""}};
+  const auto form = [&](std::string_view name,
+                        const std::vector<std::array<std::string, 3>>& more) {
+    auto parts = fields;
+    parts.insert(parts.end(), more.begin(), more.end());
+    bench.Form(name, parts);
+  };
+  form("files", {{"references", "a movie", "a.mp4"},
+                 {"references", "a picture", "b.png"},
+                 {"references", DataUrl("audio/wav", "sound"), ""}});
+  form("a bad file", {{"references", "bad", "a.mp4"}});
+  form("an empty file", {{"references", "", "a.mp4"}});
+  // Without seconds, the video is as long as the one sound.
+  const auto tone = [](std::string_view seconds) {
+    return '"' + DataUrl("audio/wav", "sound " + std::string(seconds)) + '"';
+  };
+  const auto follow = [&](std::string_view name, const std::string& references,
+                          std::string_view rest = {}) {
+    bench.Post(name, R"({"model":"minimax-h3","prompt":"x","references":)" +
+                         references + std::string(rest) + "}");
+  };
+  const std::string voice = '[' + image + ',' + tone("7.291667") + ']';
+  follow("as long as a sound", voice);
+  follow("null seconds", voice, R"(,"seconds":null)");
+  follow("empty seconds", voice, R"(,"seconds":"")");
+  follow("no sound", '[' + image + ']');
+  follow("two sounds", '[' + tone("5") + ',' + tone("6") + ']');
+  follow("a short sound", '[' + image + ',' + tone("1") + ']');
+  follow("a sound and a bad one", '[' + tone("5") + ',' + bad + ']');
+  follow("frames without seconds", voice, R"(,"gufo":{"frames":175})");
+  follow("a frame without seconds", voice,
+         R"(,"size":"256x256","gufo":{"preset":"dev","output_format":"ppm"})");
+  bench.Form("a form without seconds", {{"model", "minimax-h3", ""},
+                                        {"prompt", "x", ""},
+                                        {"references", "sound 4.5", "a.wav"}});
+  for (const std::string_view ratio :
+       {R"("16:9")", R"("9:16")", R"("5:1")", R"("wide")", "null"})
+    bench.Ask(R"("seconds":5,"gufo":{"aspect_ratio":)" + std::string(ratio) +
+              '}');
+  bench.Ask(R"("seconds":5,"first_frame":)" + image +
+            R"(,"gufo":{"aspect_ratio":"1:1"})");
+  bench.Seen();
+  // The model's own answer: it is not installed here.
+  ext::RegisterVideoProvider(registered);
+  ask("without the model", '[' + image + ']');
 }
 
 void Forms(const fs::path& base) {
@@ -724,6 +849,39 @@ void Limits(const fs::path& base) {
   bench.Seen();
 }
 
+/// Few steps, and the presets that need a LoRA for them.
+void Turbo(const fs::path& base) {
+  const auto ask = [](Bench& bench) {
+    for (const std::string_view members :
+         {R"("model":"minimax-h3-turbo","seconds":5)",
+          R"("model":"minimax-h3-turbo-544","seconds":5)",
+          R"("model":"minimax-h3-turbo-544","seconds":5,"size":"960x544")",
+          R"("model":"minimax-h3-turbo-fullres","seconds":5,)"
+          R"("size":"1344x768")",
+          R"("seconds":5,"size":"960x544")",
+          R"("seconds":5,"size":"960x544","gufo":{"preset":"fast"})",
+          R"("seconds":5,"gufo":{"preset":"turbo","steps":4})",
+          R"("seconds":5,"gufo":{"preset":"fast","steps":2})",
+          R"("seconds":5,"gufo":{"steps":100})",
+          R"("seconds":5,"gufo":{"steps":1})",
+          R"("seconds":5,"gufo":{"steps":101})",
+          R"("seconds":5,"gufo":{"steps":4.5})",
+          R"("seconds":5,"gufo":{"steps":"4"})",
+          R"("seconds":5,"gufo":{"steps":null})"})
+      bench.Ask(members);
+    bench.served.Get("/v1/models");
+    bench.Seen();
+  };
+  Section("few steps without a LoRA");
+  Bench plain(base / "plain", 1000);
+  ask(plain);
+  Section("few steps with LoRAs");
+  Bench loras(base / "loras", 1000, 0,
+              {{.path = "turbo.safetensors"},
+               {.path = "style.safetensors", .strength = 0.5F}});
+  ask(loras);
+}
+
 // ---- Without a service, log lines and trace records ----
 
 void NoService(const fs::path& base) {
@@ -839,11 +997,13 @@ int main(int argc, char** argv) try {
   Fields(base);
   Options(base);
   Keyframes(base);
+  References(base);
   Forms(base);
   States(base);
   Restart(base);
   Content(base);
   Limits(base);
+  Turbo(base);
   std::clog.rdbuf(sink);
   LogsAndTrace(base);
   fs::remove_all(base, ignored);

@@ -7,6 +7,7 @@
 #include <cmath>
 #include <fstream>
 #include <future>
+#include <gufo/ext/memory_need.hpp>
 #include <gufo/ext/platform/os_info.hpp>
 #include <gufo/ext/sha256.hpp>
 #include <iomanip>
@@ -15,6 +16,7 @@
 #include <utility>
 
 #include "src/models/minimax_h3/conditioning.hpp"
+#include "src/models/minimax_h3/h3_references.hpp"
 #include "src/models/minimax_h3/image_processor.hpp"
 #include "src/models/minimax_h3/sampling.hpp"
 #include "src/models/minimax_h3/tokenizer.hpp"
@@ -30,17 +32,15 @@ std::optional<int> ResolveDurationFrames(std::string_view seconds,
       std::isfinite(duration)) {
     if (duration == 1.0)
       return 22;
-    if (duration >= 5.0 && duration <= 15.0) {
-      const int frames = AlignFrameCount(
-          static_cast<int>(std::ceil(duration * kH3FramesPerSecond)));
-      if (frames <= kH3MaximumFrames)
-        return frames;
-    }
+    // The released rule: round to whole frames (Python round, ties to even),
+    // then up to the VAE grid.
+    if (duration >= kH3MinimumVideoSeconds &&
+        duration <= kH3MaximumVideoSeconds)
+      return AlignFrameCount(
+          static_cast<int>(std::nearbyint(duration * kH3FramesPerSecond)));
   }
   if (error != nullptr)
-    *error =
-        "MiniMax H3 seconds must be 1 (diagnostic) or 5..15 with "
-        "24-fps VAE alignment fitting within 345 frames (14.375 seconds)";
+    *error = "MiniMax H3 seconds must be 1 (diagnostic) or from 4 to 15";
   return std::nullopt;
 }
 
@@ -480,23 +480,55 @@ std::optional<GenerationParameters> ResolveGenerationPreset(
                   .decode_audio = false,
                   .mux = false,
                   .selected_frames = {0, 11, 21}};
+  } else if (name == "turbo" || name == "turbo-512") {
+    parameters = {.preset = "turbo-512",
+                  .internal_width = 512,
+                  .internal_height = 512,
+                  .output_width = 512,
+                  .output_height = 512,
+                  .frames = 22,
+                  .evaluations = 6,
+                  .active_blocks = 50,
+                  .reuse_interval = 1,
+                  .selected_frames = {}};
+  } else if (name == "turbo-960x544" || name == "turbo-544") {
+    parameters = {.preset = "turbo-960x544",
+                  .internal_width = 960,
+                  .internal_height = 544,
+                  .output_width = 960,
+                  .output_height = 544,
+                  .frames = 124,
+                  .evaluations = 6,
+                  .active_blocks = 50,
+                  .reuse_interval = 1,
+                  .selected_frames = {}};
+  } else if (name == "turbo-1344x768" || name == "turbo-fullres") {
+    parameters = {.preset = "turbo-1344x768",
+                  .internal_width = 1344,
+                  .internal_height = 768,
+                  .output_width = 1344,
+                  .output_height = 768,
+                  .frames = 124,
+                  .evaluations = 6,
+                  .active_blocks = 50,
+                  .reuse_interval = 1,
+                  .selected_frames = {}};
   } else {
     SetError(error,
              "unknown MiniMax H3 preset; expected exact, exact-1344x768, "
-             "fast, aggressive, or dev");
+             "fast, aggressive, dev, turbo, turbo-960x544, or turbo-1344x768");
     return std::nullopt;
   }
   return parameters;
 }
 
-std::optional<GenerationParameters> ResolveKeyframeParameters(
-    const GenerationParameters& parameters, int keyframe_width,
-    int keyframe_height, std::string* error) {
+std::optional<GenerationParameters> ResolveCanvasParameters(
+    const GenerationParameters& parameters, double aspect_width,
+    double aspect_height, std::string* error) {
   if (parameters.internal_width < kH3CanvasMultiple ||
       parameters.internal_height < kH3CanvasMultiple ||
-      parameters.output_width < 2 || parameters.output_height < 2 ||
-      keyframe_width <= 0 || keyframe_height <= 0) {
-    SetError(error, "invalid MiniMax H3 keyframe canvas request");
+      parameters.output_width < 2 || parameters.output_height < 2) {
+    SetError(error, "invalid MiniMax H3 canvas request");
     return std::nullopt;
   }
   const int short_edge =
@@ -504,20 +536,9 @@ std::optional<GenerationParameters> ResolveKeyframeParameters(
   const std::int64_t budget =
       static_cast<std::int64_t>(parameters.internal_width) *
       parameters.internal_height;
-  const auto canvas = ResolveCanvasSize(keyframe_width, keyframe_height,
-                                        short_edge, budget, error);
+  const auto canvas =
+      ResolveCanvasSize(aspect_width, aspect_height, short_edge, budget, error);
   if (!canvas.has_value()) {
-    return std::nullopt;
-  }
-  // The released processor would upscale such a keyframe before the vision
-  // tower; only the small `dev` budget and custom canvases reach this.
-  if (static_cast<std::int64_t>(canvas->width) * canvas->height <
-      image_processor::kVisionMinimumPixels) {
-    SetError(error,
-             "MiniMax H3 keyframe canvas " + std::to_string(canvas->width) +
-                 "x" + std::to_string(canvas->height) +
-                 " is below the 65536-pixel vision minimum; use a larger "
-                 "preset or size, or a keyframe closer to square");
     return std::nullopt;
   }
   const auto scale_axis = [](int value, int preset_output,
@@ -539,8 +560,76 @@ std::optional<GenerationParameters> ResolveKeyframeParameters(
   return resolved;
 }
 
-bool ValidateGenerationParameters(const GenerationParameters& parameters,
+bool CheckReferencedSequence(const GenerationParameters& parameters,
+                             std::span<const Reference> references,
+                             std::size_t prompt_tokens, std::string* error) {
+  const auto resolved = ResolveAspectRatioParameters(parameters, error);
+  if (!resolved.has_value()) {
+    return false;
+  }
+  const auto geometry = ResolveGenerationGeometry(resolved->internal_width,
+                                                  resolved->internal_height,
+                                                  resolved->frames, error);
+  return geometry.has_value() &&
+         CheckSequenceRows(prompt_tokens +
+                               ReferenceRows(references, resolved->frames) +
+                               TargetRows(*geometry),
+                           error);
+}
+
+std::optional<GenerationParameters> ResolveAspectRatioParameters(
+    const GenerationParameters& parameters, std::string* error) {
+  if (parameters.aspect_ratio.empty()) {
+    return parameters;
+  }
+  const char* const end =
+      parameters.aspect_ratio.data() + parameters.aspect_ratio.size();
+  int width = 0;
+  int height = 0;
+  const auto [colon, width_status] =
+      std::from_chars(parameters.aspect_ratio.data(), end, width);
+  if (width_status == std::errc{} && colon != end && *colon == ':') {
+    const auto [last, height_status] = std::from_chars(colon + 1, end, height);
+    if (height_status == std::errc{} && last == end && width > 0 &&
+        height > 0) {
+      return ResolveCanvasParameters(parameters, width, height, error);
+    }
+  }
+  SetError(error,
+           "MiniMax H3 aspect ratio must be a ratio like 16:9, from 1:4 to "
+           "4:1");
+  return std::nullopt;
+}
+
+std::optional<GenerationParameters> ResolveKeyframeParameters(
+    const GenerationParameters& parameters, int keyframe_width,
+    int keyframe_height, std::string* error) {
+  auto resolved = ResolveCanvasParameters(parameters, keyframe_width,
+                                          keyframe_height, error);
+  // The released processor would upscale such a keyframe before the vision
+  // tower; only the small `dev` budget and custom canvases reach this.
+  if (resolved.has_value() &&
+      static_cast<std::int64_t>(resolved->internal_width) *
+              resolved->internal_height <
+          image_processor::kVisionMinimumPixels) {
+    SetError(error, "MiniMax H3 keyframe canvas " +
+                        std::to_string(resolved->internal_width) + "x" +
+                        std::to_string(resolved->internal_height) +
+                        " is below the 65536-pixel vision minimum; use a "
+                        "larger preset or size, or a keyframe closer to "
+                        "square");
+    return std::nullopt;
+  }
+  return resolved;
+}
+
+bool ValidateGenerationParameters(const GenerationParameters& requested,
                                   std::string* error) {
+  const auto resolved = ResolveAspectRatioParameters(requested, error);
+  if (!resolved.has_value()) {
+    return false;
+  }
+  const GenerationParameters& parameters = *resolved;
   if (parameters.preset.empty() || parameters.output_width < 2 ||
       parameters.output_height < 2 || (parameters.output_width & 1) != 0 ||
       (parameters.output_height & 1) != 0 || parameters.evaluations < 2 ||
@@ -624,7 +713,12 @@ std::string GenerationParametersJson(const GenerationParameters& parameters,
     }
     output << parameters.selected_frames[index];
   }
-  output << "]\n}\n";
+  output << "]";
+  if (!parameters.aspect_ratio.empty()) {
+    output << ",\n  \"aspect_ratio\": \"" << EscapeJson(parameters.aspect_ratio)
+           << "\"";
+  }
+  output << "\n}\n";
   return output.str();
 }
 
@@ -652,18 +746,50 @@ constexpr std::uint64_t kGiB = 1ULL << 30;
 // What each phase allocates at most, workspaces included.
 constexpr std::uint64_t kPromptBytes = 8 * kGiB;
 constexpr std::uint64_t kKeyframeBytes = 12 * kGiB;
+constexpr std::uint64_t kReferenceBytes = 8 * kGiB;
 constexpr std::uint64_t kDenoiserWeightBytes = 38 * kGiB;
 constexpr std::uint64_t kVideoVaeBytes = 11 * kGiB;
 
-// Activations grow with the rows, one per 2x2 patch of the video latent. The
-// fixed part covers the text, the audio and the keyframes.
-std::uint64_t DenoiserWorkspaceBytes(const GenerationGeometry& geometry) {
+// The prompt encoder's memory with references, whose pictures can take most of
+// the sequence: one row per 2x2 patches.
+std::uint64_t PromptBytes(std::span<const KeyframeVision> visions) {
+  constexpr std::uint64_t kRowBytes = 136U << 10;
+  std::uint64_t patches = 0;
+  for (const KeyframeVision& vision : visions) {
+    patches += static_cast<std::uint64_t>(vision.grid_h) *
+               static_cast<std::uint64_t>(vision.grid_w);
+  }
+  return kPromptBytes + kRowBytes * (patches / 4U);
+}
+
+// The token refiner's memory, which is free again before the transformer's
+// activations are allocated.
+std::uint64_t RefinerBytes(std::size_t prompt_tokens) {
+  constexpr std::uint64_t kRowBytes = 288U << 10;
+  return 2 * kGiB + kRowBytes * prompt_tokens;
+}
+
+// Activations grow with the rows. The fixed part covers the keyframes.
+std::uint64_t DenoiserWorkspaceBytes(
+    const GenerationGeometry& geometry, std::size_t prompt_tokens,
+    std::span<const ReferenceLatent> references) {
   constexpr std::uint64_t kRowBytes = 96U << 10;
-  return 2 * kGiB +
-         kRowBytes *
-             static_cast<std::uint64_t>(geometry.temporal.video_latent_frames) *
-             static_cast<std::uint64_t>(geometry.latent_height / 2) *
-             static_cast<std::uint64_t>(geometry.latent_width / 2);
+  std::uint64_t rows = prompt_tokens + TargetRows(geometry);
+  for (const ReferenceLatent& reference : references) {
+    rows += reference.visual.size() / kH3VideoPatchWidth +
+            reference.sound.size() / kH3AudioLatentChannels;
+  }
+  return 2 * kGiB + kRowBytes * rows;
+}
+
+// Names what the references condition on, for reuse: a server stores each
+// request's files under new names.
+std::string ReferenceKey(std::span<const Reference> references, int frames) {
+  std::string key;
+  for (const Reference& reference : references) {
+    key += crypto::Sha256FileHex(reference.path);
+  }
+  return key.empty() ? key : key + ":" + std::to_string(frames);
 }
 
 // Drops retained weights, cheapest to reload first, until `bytes` fit.
@@ -700,12 +826,39 @@ bool Generate(const GenerationRequest& request,
     }
     return false;
   }
+  if (request.parameters.preset.starts_with("turbo-") &&
+      request.loras.empty()) {
+    SetError(error,
+             "the MiniMax H3 turbo presets need a LoRA trained for few steps");
+    return false;
+  }
   const bool conditioned =
       !request.first_frame_path.empty() || !request.last_frame_path.empty();
   // The geometry anchor (packed index 0: the first keyframe, or a lone last
   // one) selects the canvas before any model work, as the released resize
   // step does; the text-only path keeps the preset canvas untouched.
-  GenerationParameters parameters = request.parameters;
+  if (conditioned && !request.parameters.aspect_ratio.empty()) {
+    SetError(error, "MiniMax H3 keyframes set the aspect ratio; leave it out");
+    return false;
+  }
+  const bool referenced = !request.reference_paths.empty();
+  std::vector<Reference> references;
+  if (referenced) {
+    if (conditioned) {
+      SetError(error,
+               "MiniMax H3 takes keyframes or references, not both; describe "
+               "a reference picture's place in the prompt instead");
+      return false;
+    }
+    if (!InspectReferences(request.reference_paths, &references, error)) {
+      return false;
+    }
+  }
+  auto shaped = ResolveAspectRatioParameters(request.parameters, error);
+  if (!shaped.has_value()) {
+    return false;
+  }
+  GenerationParameters parameters = std::move(*shaped);
   core::Image first_image;
   core::Image last_image;
   if (conditioned) {
@@ -734,8 +887,11 @@ bool Generate(const GenerationRequest& request,
   const auto total_begin = Clock::now();
   Report(progress, progress_opaque, "inventory", 0, 1);
   auto begin = Clock::now();
-  auto inventory = ModelInventory::Inspect(request.model_root,
-                                           request.source_manifest, error);
+  const Transformer transformer =
+      referenced ? Transformer::kRef2va : Transformer::kFl2va;
+  auto inventory =
+      ModelInventory::Inspect(request.model_root, request.source_manifest,
+                              {.transformer = transformer}, error);
   local.inventory_ms = Milliseconds(begin, Clock::now());
   if (!inventory.has_value()) {
     return false;
@@ -748,6 +904,19 @@ bool Generate(const GenerationRequest& request,
     *cache = {};
     cache->model_root = request.model_root;
     cache->source_manifest = request.source_manifest;
+  }
+  if (cache->transformer != transformer) {
+    cache->denoiser = {};
+    cache->transformer = transformer;
+  }
+  if (cache->loras != request.loras) {
+    cache->denoiser = {};
+    cache->loras.clear();
+    cache->lora_set = LoraSet::Load(request.loras, error);
+    if (!cache->lora_set.has_value()) {
+      return false;
+    }
+    cache->loras = request.loras;
   }
 
   begin = Clock::now();
@@ -762,11 +931,12 @@ bool Generate(const GenerationRequest& request,
   const Tokenizer& tokenizer = *cache->tokenizer;
   std::vector<std::uint32_t> tokens;
   if (!tokenizer.EncodePrompt(request.prompt, &tokens, error) ||
-      tokens.empty()) {
+      tokens.empty() ||
+      (referenced && !CheckReferencedSequence(parameters, references,
+                                              tokens.size(), error))) {
     return false;
   }
   local.tokenizer_ms = Milliseconds(begin, Clock::now());
-  local.prompt_tokens = tokens.size();
 
   Report(progress, progress_opaque, "prompt", 0, 1);
   // Reference workflow order (modular_blocks_minimax_h3.py): resize onto the
@@ -798,15 +968,43 @@ bool Generate(const GenerationRequest& request,
   }
   begin = Clock::now();
   PromptEmbedding embedding;
+  const std::string reference_key = ReferenceKey(references, parameters.frames);
+  const bool same_references = cache->references == reference_key;
   const bool same_prompt = cache->embedding.tokens != 0 &&
-                           cache->prompt == request.prompt &&
+                           cache->prompt == request.prompt && same_references &&
                            SamePixels(cache->keyframes, keyframes);
-  if (!same_prompt) {
+  if (!same_prompt && !referenced) {
     MakeRoom(kPromptBytes, cache);
   }
   if (same_prompt) {
     embedding = cache->embedding;
     keyframes = cache->keyframes;
+  } else if (referenced) {
+    if (!same_references) {
+      MakeRoom(kReferenceBytes, cache);
+    }
+    const int phases = static_cast<int>(references.size()) + 1;
+    EncodedReferences encoded;
+    if (!EncodeReferences(
+            *inventory, references, parameters.frames, !same_references,
+            cancellation,
+            [&](int done) {
+              Report(progress, progress_opaque, "prompt", done, phases);
+            },
+            &encoded, error)) {
+      return false;
+    }
+    if (!same_references) {
+      cache->embedding = {};
+      cache->reference_latents = std::move(encoded.latents);
+      cache->references = reference_key;
+    }
+    MakeRoom(PromptBytes(encoded.visions), cache);
+    if (!EncodePromptMultimodal(*inventory, tokenizer, request.prompt,
+                                encoded.pieces, encoded.visions, cancellation,
+                                &embedding, &local.prompt_encoder, error)) {
+      return false;
+    }
   } else if (keyframes.empty()) {
     if (!EncodePromptLayer50(*inventory, tokens, {}, cancellation, &embedding,
                              &local.prompt_encoder, error)) {
@@ -824,12 +1022,14 @@ bool Generate(const GenerationRequest& request,
       keyframe_visions.push_back(std::move(vision));
     }
     if (!EncodePromptMultimodal(*inventory, tokenizer, request.prompt,
+                                KeyframePieces(keyframe_visions),
                                 keyframe_visions, cancellation, &embedding,
                                 &local.prompt_encoder, error)) {
       return false;
     }
   }
   local.prompt_ms = Milliseconds(begin, Clock::now());
+  local.prompt_tokens = referenced ? embedding.tokens : tokens.size();
   Report(progress, progress_opaque, "prompt", 1, 1);
 
   const auto geometry = ResolveGenerationGeometry(parameters.internal_width,
@@ -844,9 +1044,24 @@ bool Generate(const GenerationRequest& request,
       static_cast<std::size_t>(geometry->latent_height) *
       static_cast<std::size_t>(geometry->latent_width);
   std::vector<float> condition_rows;
+  std::vector<float> audio_condition_rows;
   std::vector<double> anchor_temporal;
+  std::vector<ReferenceShape> reference_shapes;
   std::optional<InitialNoise> noise;
-  if (!conditioned) {
+  if (referenced) {
+    const std::vector<ReferenceLatent>& latents = cache->reference_latents;
+    noise = BuildInitialNoise(request.seed, ReferenceNoiseElements(latents),
+                              video_elements, kH3AudioLatentChannels,
+                              geometry->temporal.audio_latent_frames, error);
+    if (!noise.has_value() ||
+        !BuildReferenceRows(latents, noise->conditions, &condition_rows,
+                            &audio_condition_rows, error)) {
+      return false;
+    }
+    for (const ReferenceLatent& latent : latents) {
+      reference_shapes.push_back(latent.shape);
+    }
+  } else if (!conditioned) {
     noise =
         BuildInitialNoise(request.seed, video_elements, kH3AudioLatentChannels,
                           geometry->temporal.audio_latent_frames, error);
@@ -865,8 +1080,8 @@ bool Generate(const GenerationRequest& request,
       }
       if (encoder == nullptr) {
         MakeRoom(kKeyframeBytes, cache);
-        encoder =
-            VideoVaeEncoder::Create(*inventory, cancellation, nullptr, error);
+        encoder = VideoVaeEncoder::Create(*inventory, /*clips=*/false,
+                                          cancellation, nullptr, error);
       }
       if (encoder == nullptr ||
           !EncodeKeyframeLatent(*inventory, *encoder, keyframe, cancellation,
@@ -890,8 +1105,8 @@ bool Generate(const GenerationRequest& request,
         static_cast<std::size_t>(geometry->latent_width / 2);
     for (std::size_t index = 0; index < keyframes.size(); ++index) {
       std::vector<float> mixed;
-      if (!MixKeyframeNoise(keyframes[index], noise->conditions[index], &mixed,
-                            error)) {
+      if (!MixConditionNoise(keyframes[index].latent, noise->conditions[index],
+                             &mixed, error)) {
         return false;
       }
       const std::size_t offset = condition_rows.size();
@@ -916,13 +1131,20 @@ bool Generate(const GenerationRequest& request,
     cache->prompt = request.prompt;
     cache->keyframes = keyframes;
     cache->embedding = embedding;
+    if (!referenced) {
+      cache->references.clear();
+      cache->reference_latents.clear();
+    }
   }
   std::vector<std::uint8_t> tags =
       !embedding.tags.empty() ? embedding.tags
                               : std::vector<std::uint8_t>(embedding.tokens, 1);
-  MakeRoom((cache->denoiser.weights == nullptr ? kDenoiserWeightBytes : 0) +
-               DenoiserWorkspaceBytes(*geometry),
-           cache);
+  MakeRoom(
+      std::max(RefinerBytes(embedding.tokens),
+               (cache->denoiser.weights == nullptr ? kDenoiserWeightBytes : 0) +
+                   DenoiserWorkspaceBytes(*geometry, embedding.tokens,
+                                          cache->reference_latents)),
+      cache);
   auto denoiser = DenoiserSession::Create(
       *inventory,
       {.geometry = *geometry,
@@ -931,11 +1153,13 @@ bool Generate(const GenerationRequest& request,
        .active_blocks = parameters.active_blocks,
        .reuse_interval = parameters.reuse_interval,
        .row_parallel_attention = parameters.row_parallel_attention,
-       .condition_video_rows = condition_rows.size() / kH3VideoPatchWidth},
+       .loras = request.loras.empty() ? nullptr : &*cache->lora_set},
       {.layer50 = embedding.values,
        .tags = tags,
+       .anchor_temporal = anchor_temporal,
+       .references = reference_shapes,
        .condition_rows = condition_rows,
-       .anchor_temporal = anchor_temporal},
+       .audio_condition_rows = audio_condition_rows},
       cancellation, &local.denoiser, error, &cache->denoiser);
   if (denoiser == nullptr) {
     return false;
@@ -1076,6 +1300,20 @@ bool Generate(const GenerationRequest& request,
 
 }  // namespace
 #endif
+
+// What a job with the default size and preset, 512x512 and `exact`, holds in
+// the denoiser's phase: its weights, its workspace and the runtime's memory. A
+// request must name its duration; this is for five seconds, the shortest
+// regular one. Measured without the video decoder, which stays beside the
+// denoiser only while memory is free. A change to the denoiser can make the
+// number wrong: tests/functional/model_services.py compares it with a job.
+static constexpr std::uint64_t kDefaultJobBytes = std::uint64_t{39388} << 20;
+
+void AnnounceNeed() {
+  // Nothing is on the device before the first job.
+  ext::AnnounceNeed({.later_bytes = kDefaultJobBytes,
+                     .error_bytes = ext::kCountedNeedErrorBytes});
+}
 
 bool GenerateTextVideo(const GenerationRequest& request,
                        const CancellationToken* cancellation,

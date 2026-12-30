@@ -27,12 +27,10 @@
 #include "src/runtime/logging/logging.hpp"
 #include "src/runtime/mem/ledger.hpp"
 #include "src/serving/text/component_cache_support.hpp"
+#include "src/serving/text/expert_cache_grant.hpp"
 #include "src/serving/text/frontier_text.hpp"
 #include "src/serving/text/selection_partitions.hpp"
 #include "src/serving/text/text_model_runner.hpp"
-#if defined(ENGINE_ENABLE_HIP)
-#include "src/runtime/hip/expert_stream/store.hpp"
-#endif
 
 namespace gufo::server {
 namespace {
@@ -46,6 +44,7 @@ thread_local const ComponentTextCache::DiskClockTesting* disk_clock_testing{};
 // completion runs inside DiscardPending, here, only when it was discarded.
 thread_local std::uint64_t discarding_checkpoint{};
 }  // namespace
+
 struct ComponentTextCache::Impl {
   struct Entry {
     // Guard fallbacks outlive their slots. Idle pieces and capture/load work
@@ -690,65 +689,6 @@ struct ComponentTextCache::Impl {
   std::vector<cache::CheckpointId> restoring;
   cache::ResourceCharge metadata;
 
-  // Sizes a streamed model's expert cache once the sessions exist and the
-  // prompt cache committed its backing: what the cache holds plus the memory it
-  // may grow into (Store::AvailableBytes), less the runner's headroom and, in
-  // host memory, the prompt-cache budget still to commit (`pending`, logged
-  // with what the backing committed, which may be less than it prepared).
-  void FitExpertCache(const TextRunnerExpertCacheClaim& claim,
-                      std::size_t backing_bytes) const {
-    if (!claim.store)
-      return;
-#if defined(ENGINE_ENABLE_HIP)
-    // Commit the whole budget before the grant. Where registered pages are
-    // charged to the device heap, later growth must also leave the heap's
-    // dispatch reserve, which the filled expert cache does not leave: a
-    // budget kept back for that growth would stay unused by either cache.
-    const bool whole = resources->commit_backing &&
-                       resources->prepare_capture &&
-                       backing_bytes > cache::kPreparedBackingBytes;
-    if (whole) {
-      resources->prepare_capture(backing_bytes);
-      if (resources->await_capture)
-        resources->await_capture();
-    }
-    std::size_t prepared = 0;
-    if (whole)
-      prepared = backing_bytes;
-    else if (resources->commit_backing)
-      prepared = std::min(backing_bytes, cache::kPreparedBackingBytes);
-    const std::uint64_t pending = backing_bytes - prepared;
-    const std::uint64_t committed = resources->committed_backing_bytes
-                                        ? resources->committed_backing_bytes()
-                                        : prepared;
-    const std::uint64_t cached = claim.store->GetStats().cache_bytes;
-    const std::uint64_t available = claim.store->AvailableBytes();
-    const std::uint64_t keep =
-        claim.headroom_bytes + (claim.store->InDeviceMemory() ? 0 : pending);
-    const std::uint64_t grant =
-        available > keep ? cached + (available - keep)
-                         : cached - std::min(cached, keep - available);
-    Logger::Info(
-        "cache",
-        "schema=component-cache-v1 event=expert_cache_grant "
-        "cached_bytes=" +
-            std::to_string(cached) +
-            " available_bytes=" + std::to_string(available) +
-            " headroom_bytes=" + std::to_string(claim.headroom_bytes) +
-            " prompt_cache_budget_bytes=" + std::to_string(budget) +
-            " prompt_cache_committed_bytes=" + std::to_string(committed) +
-            " prompt_cache_pending_bytes=" + std::to_string(pending) +
-            " grant_bytes=" + std::to_string(grant));
-    if (!claim.store->Fit(grant))
-      Logger::Warn("cache",
-                   "schema=component-cache-v1 event=expert_cache_fit_failed "
-                   "grant_bytes=" +
-                       std::to_string(grant));
-#else
-    (void)backing_bytes;
-#endif
-  }
-
   Impl(std::shared_ptr<TextModelRunner> runner, std::size_t count,
        std::size_t ram, std::size_t slot_ceiling,
        const std::optional<TextRunnerDiskCacheOptions>& options,
@@ -997,7 +937,7 @@ struct ComponentTextCache::Impl {
       ledger.ConstrainLimits({ram + staging, ram, staging, ram});
     }
     budget = ram_enabled ? ram : 0;
-    FitExpertCache(experts, ram);
+    FitExpertCache(*this->runner, experts, *resources, ram, budget);
     if (options) {
       const auto* testing = disk_metadata_testing;
       disk_metadata_allowance = testing ? testing->allowance_bytes
@@ -1597,7 +1537,7 @@ struct ComponentTextCache::Impl {
         bytes += c.private_state->bytes;
     }
     auto job = cache::PersistenceJob(ledger, File(1, private_id), manifest,
-                                     std::move(sources));
+                                     std::move(sources), {}, demoting);
     // Log outside the serving mutex.
     const auto skipped = [&](const char* reason) {
       LogPersistenceSkipped(reason, checkpoint->Boundary(),
@@ -3018,6 +2958,7 @@ std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::Acquire(
                 "cache",
                 "schema=component-cache-v1 event=disk_restore tokens=" +
                     std::to_string(candidate.boundary) +
+                    " checkpoint_id=" + std::to_string(id.value) +
                     " bytes=" + std::to_string(timing.bytes) + " pieces=" +
                     std::to_string(timing.pieces) + " stream_acquire_ms=" +
                     std::to_string(timing.stream_acquire_ns / 1e6) +
@@ -4449,6 +4390,8 @@ bool ComponentTextCache::ReclaimState(std::size_t bytes,
   struct Candidate {
     Impl::Entry* entry;
     std::optional<Clock::time_point> writing;
+    // Read once: the idle copy worker can change it during the sort.
+    std::pair<bool, Impl::Rank> rank;
   };
   std::vector<Candidate> order;
   {
@@ -4468,15 +4411,14 @@ bool ComponentTextCache::ReclaimState(std::size_t bytes,
       if (entry.busy || entry.reserved || !entry.account ||
           (keep && *keep == i) || entry.account->charged_bytes() == 0)
         continue;
-      order.push_back({&entry, Impl::ObservedWrites(entry).since});
+      const auto writing = Impl::ObservedWrites(entry).since;
+      order.push_back(
+          {&entry, writing, {writing.has_value(), impl_->ColdRank(entry)}});
     }
-    std::ranges::sort(order, [&](const auto& a, const auto& b) {
-      return std::pair(a.writing.has_value(), impl_->ColdRank(*a.entry)) <
-             std::pair(b.writing.has_value(), impl_->ColdRank(*b.entry));
-    });
+    std::ranges::sort(order, {}, &Candidate::rank);
   }
   const auto now = Clock::now();
-  for (const auto& [entry, writing] : order) {
+  for (const auto& [entry, writing, rank] : order) {
     if (writing && (lossless || now - *writing < write_wait)) {
       ++deferred;
       continue;

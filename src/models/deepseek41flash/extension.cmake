@@ -64,6 +64,7 @@ gufo_extension_target(
   SOURCES
     continuation_adapter.cpp
     engine.cpp
+    runtime/expert_load.cpp
     runtime/expert_store.cpp
     runtime/model_data.cpp
     runtime/sampling.cpp
@@ -90,7 +91,9 @@ if(TARGET gufo_deepseek41flash_hip)
   gufo_extension_hip_sources(gufo_deepseek41flash_hip
     SOURCES
       kernels/rocm/backend.hip.cpp
+      kernels/rocm/ds41_draft_head.hip.cpp
       kernels/rocm/ds41_expert_gemv.hip.cpp
+      kernels/rocm/ds41_expert_load.hip.cpp
       kernels/rocm/ds41_gemv.hip.cpp
       kernels/rocm/ds41_head_screen.hip.cpp
       kernels/rocm/ds41_v41.hip.cpp
@@ -181,7 +184,11 @@ _deepseek41flash_test(text_contract "cpu;tools"
   LINK_LIBRARIES gufo_deepseek41flash)
 _deepseek41flash_test(tp_plan "cpu;tp"
   LINK_LIBRARIES gufo_deepseek41flash)
+_deepseek41flash_test(prompt_lookup "cpu"
+  LINK_LIBRARIES gufo_deepseek41flash)
 _deepseek41flash_test(tp_dspark "cpu;tp"
+  LINK_LIBRARIES gufo_deepseek41flash)
+_deepseek41flash_test(tp_load "cpu;tp"
   LINK_LIBRARIES gufo_deepseek41flash)
 
 # The GPU tests and probes need HIP, and the ones whose fixtures use POSIX file
@@ -200,7 +207,7 @@ _deepseek41flash_test(tokenizer "hip;tokenization"
 _deepseek41flash_test(checkpoint_size "hip;cache"
   LINK_LIBRARIES gufo_deepseek41flash_hip gufo_deepseek41flash gufo_ext_hip)
 foreach(name IN ITEMS attention candidate_mask draft_sampling expert_store
-                      hc_state_pass head_screen mmq_typed)
+                      fused_rows hc_state_pass head_screen mmq_typed q8_levels)
   _deepseek41flash_test(${name} "hip;gpu;rdna35;quality;deepseek41flash-gpu"
     LINK_LIBRARIES gufo_deepseek41flash_hip gufo_deepseek41flash gufo_ext_hip)
 endforeach()
@@ -234,3 +241,14 @@ foreach(name IN ITEMS load_probe f16_bench gemv_bench vision_probe)
     add_dependencies(deepseek41flash_probes deepseek41flash_${name})
   endif()
 endforeach()
+
+if(BUILD_TESTING)
+  # Every load-time buffer is counted by the announced memory need.
+  find_package(Python3 REQUIRED COMPONENTS Interpreter)
+  add_test(NAME deepseek41flash.uncounted_allocations
+    COMMAND ${Python3_EXECUTABLE}
+      ${PROJECT_SOURCE_DIR}/tests/runtime/hip/uncounted_allocations_test.py
+      ${CMAKE_CURRENT_LIST_DIR}/tests/uncounted_allocations.json)
+  set_tests_properties(deepseek41flash.uncounted_allocations PROPERTIES
+    LABELS "cpu;repository;deepseek41flash" TIMEOUT 30)
+endif()

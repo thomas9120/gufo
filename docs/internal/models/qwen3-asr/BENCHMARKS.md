@@ -1,11 +1,20 @@
 # Qwen3-ASR benchmarks
 
-All tables but the [NPU](#npu)'s are from 2026-12-24, Windows 11 on gfx1151
-(Strix Halo), ROCm 10.1, 128 GiB of which 96 for the GPU, BF16, the
-`windows-release` build of this version, measured over HTTP with
-`tools/bench/model-bench.py --model qwen3-asr`
-(see [benchmark methodology](../../benchmarks.md#model-benchmark-driver)); the
-memory table was added with its `record` command.
+**The GPU rows for Strix Halo are the Gorgon Halo values, copied.** They were
+measured on Gorgon Halo only (Ryzen AI Max+ PRO 495, Radeon 8065S, about
+187 GiB of unified memory, Linux 7.3.9, ROCm 10.1, `performance` power profile)
+on December 30, 2026, with the Nix release build of main `a925c950`, BF16, over
+HTTP with `tools/bench/bench-model.py qwen3-asr`
+(see [benchmark methodology](../../benchmarks.md#model-benchmark-driver)). The
+next Strix Halo run replaces them. The [NPU](#npu) table is measured on Strix
+Halo.
+
+The last Strix Halo run (December 24, 2026, Windows 11, `70474eaf`) took 205 ms
+instead of 193 ms for the 10 s clip and 795 instead of 779 ms for eight at once,
+with the first text after 49 ms in both. It was ready after 2.2 s instead of
+2.4 s and held 7.1 GiB instead of 7.0 GiB. The hosts, operating systems and
+versions all differ, so this is no measurement of the platforms alone.
+
 The same run wrote the [live-caption sample](samples/samples.json). RTF =
 request time / input duration, lower is better; real-time speed is its
 inverse.
@@ -13,8 +22,8 @@ inverse.
 The decoder excludes the audio tower's weights, saving **606 MiB** of device
 storage; the complete transcript still passes.
 
-On the same machine, medians of repeated requests before and after
-[drafting and the decode program](EXPERIMENTS.md). First text is that of a
+On one Windows machine (Strix Halo, December 24, 2026), medians of repeated
+requests before and after [drafting and the decode program](EXPERIMENTS.md). First text is that of a
 streamed request; every transcript is the same as before:
 
 | Request | First text before | First text after | Total before | Total after |
@@ -45,7 +54,7 @@ Model loading is excluded.
 <!-- bench:single-request -->
 | Audio length (s) | Median request (ms) | Real-time factor (x) | Real-time speed (x) | First text (ms) | Audio encoder (ms) | Text prefill and generation (ms) |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 10.00 | 205.21 | 0.0205 | 48.7 | 49.33 | 12.75 | 188.57 |
+| 10.00 | 192.85 | 0.0193 | 51.9 | 49.20 | 13.35 | 178.43 |
 <!-- /bench -->
 
 Stage medians are measured separately; do not sum them into another headline.
@@ -62,15 +71,16 @@ the same clip, C identical streamed requests per burst: one warm-up burst and
 three timed bursts per C, medians over every request. First text is each
 request's first `transcript.text.delta`; real-time speed per request is the
 clip's length over the median request, and together it is C clips over the
-burst's wall time.
+burst's wall time. GTT is the GPU memory in use over that of the warm server, at
+its peak and after the burst.
 
 <!-- bench:multi-request -->
-| Concurrent requests | Median request (ms) | First text (ms) | Real-time speed per request (x) | Real-time speed (x) |
-| ---: | ---: | ---: | ---: | ---: |
-| 1 | 202.85 | 50.15 | 49.3 | 49.1 |
-| 2 | 296.44 | 93.60 | 33.7 | 63.8 |
-| 4 | 486.45 | 172.02 | 20.6 | 76.8 |
-| 8 | 795.16 | 299.96 | 12.6 | 94.1 |
+| Concurrent requests | Median request (ms) | First text (ms) | Real-time speed per request (x) | Real-time speed (x) | Extra GTT peak (MiB) | Extra GTT idle (MiB) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 193.04 | 49.03 | 51.8 | 51.6 | 66 | 60 |
+| 2 | 282.11 | 90.09 | 35.4 | 66.9 | 122 | 60 |
+| 4 | 469.06 | 169.26 | 21.3 | 80.0 | 234 | 60 |
+| 8 | 779.44 | 300.72 | 12.8 | 95.6 | 458 | 60 |
 <!-- /bench -->
 
 Up to eight pieces decode together in batched steps, also those of one long
@@ -86,25 +96,61 @@ before), and the text equals the offline transcript. Pieces of a long stream end
 where `SplitAudio` cuts a file. The final pass verifies the last hypothesis as
 drafts with a transformer prefill GEMM (and batched decode GEMV for `lm_head`), so
 a near tie can still resolve differently than offline decoding (seen with a forced
-German translation of the English test clip). NPU execution remains serialized.
+German translation of the English test clip). The NPU batches requests the same way.
 
 ## Loading and memory
 
 Loading is HTTP readiness of `gufo serve asr` with the model's files dropped
-from the page cache. Memory is the peak of the server's dedicated and shared
-usage in Windows' GPU Process Memory counters, every 100 ms over three requests
-of the clip.
+from the page cache. Memory is the peak device memory in use, less that in use
+before the server started, every 100 ms over three requests of the clip.
 
 <!-- bench:loading -->
 | Variant | Ready (s) |
 | --- | ---: |
-| 1.7B BF16 | 2.22 |
+| 1.7B BF16 | 2.43 |
 <!-- /bench -->
 
 <!-- bench:memory -->
 | Workload | Peak device memory (GiB) |
 | --- | ---: |
-| 10 s clip | 7.12 |
+| 10 s clip | 7.03 |
+<!-- /bench -->
+
+## Gorgon Halo
+
+The measured values that the tables above copy (Radeon 8065S).
+
+### Single request
+
+<!-- bench:single-request@gorgon-halo -->
+| Audio length (s) | Median request (ms) | Real-time factor (x) | Real-time speed (x) | First text (ms) | Audio encoder (ms) | Text prefill and generation (ms) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 10.00 | 192.85 | 0.0193 | 51.9 | 49.20 | 13.35 | 178.43 |
+<!-- /bench -->
+
+### Concurrent requests
+
+<!-- bench:multi-request@gorgon-halo -->
+| Concurrent requests | Median request (ms) | First text (ms) | Real-time speed per request (x) | Real-time speed (x) | Extra GTT peak (MiB) | Extra GTT idle (MiB) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 193.04 | 49.03 | 51.8 | 51.6 | 66 | 60 |
+| 2 | 282.11 | 90.09 | 35.4 | 66.9 | 122 | 60 |
+| 4 | 469.06 | 169.26 | 21.3 | 80.0 | 234 | 60 |
+| 8 | 779.44 | 300.72 | 12.8 | 95.6 | 458 | 60 |
+<!-- /bench -->
+
+### Loading and memory
+
+<!-- bench:loading@gorgon-halo -->
+| Variant | Ready (s) |
+| --- | ---: |
+| 1.7B BF16 | 2.43 |
+<!-- /bench -->
+
+<!-- bench:memory@gorgon-halo -->
+| Workload | Peak device memory (GiB) |
+| --- | ---: |
+| 10 s clip | 7.03 |
 <!-- /bench -->
 
 ## Reproduction
@@ -122,21 +168,34 @@ Long-form corpus accuracy remains **TODO**.
 
 ## NPU
 
-Measured on November 13, 2026 with `gufo transcribe --npu`
-(`HIP_VISIBLE_DEVICES=-1`) against the GPU on the same build, on Linux. The GPU
-has become faster since; the NPU path is unchanged. The transcript
-of `tests/functional/fixtures/audio/clear-english-voice.wav` (10 s) and of a
-40 s clip made of four copies match the GPU exactly.
+Measured on December 25, 2026 with `gufo serve asr --npu`
+(`HIP_VISIBLE_DEVICES=-1`) against the GPU on the same build, on Linux, with
+`tests/functional/fixtures/audio/clear-english-voice.wav` (10 s) and four
+copies of it. The transcripts are the same.
 
 <!-- bench:devices -->
 | Workload | GPU Total (ms) | NPU Total (ms) | NPU / GPU |
 | --- | ---: | ---: | ---: |
-| 10 s clip, total | 586 | 1,270 | 46% |
-| 40 s clip, total | 2,447 | 4,748 | 52% |
+| 10 s clip, first text | 58 | 83 | 70% |
+| 10 s clip, total | 213 | 309 | 69% |
+| 40 s clip, total | 751 | 1,214 | 62% |
+| 8 clips of 10 s at once, total | 857 | 947 | 90% |
 <!-- /bench -->
 
-On the 10 s clip the audio encoder takes 77 ms (matrix products on
-`BfpGemm`), the 145-token prefill 165 ms and decoding 36.4 ms per token on the
-fused one-dispatch Qwen3 decoder (`src/families/qwen/npu/kernels/qwen3dec`), near the
-NPU's DRAM ceiling for 1.83 GB of Q8_0 weights per token. See
-[the NPU notes](../../npu.md).
+The version before, on the same day and machine, took 1,264 ms for the 10 s
+clip (first text after 332 ms), 5,002 ms for 40 s and 10,111 ms for eight clips
+at once. Its server held up to 12.7 GiB, this one 9.3 GiB. The CPU works more:
+1.6 instead of 0.6 CPU seconds for the 10 s clip.
+
+| 500 LibriSpeech test-clean utterances, 4 at once | Word errors of 9,485 | Same transcript as the GPU | Time |
+| --- | ---: | ---: | ---: |
+| GPU | 163 (1.72%) | - | 52 s |
+| NPU | 164 (1.73%) | 459 | 77 s |
+| NPU before | 164 (1.73%) | 464 | 599 s |
+
+A request's convolutions run on the CPU (7 ms for 10 s of audio), the encoder's
+layers and the prompt in one NPU dispatch each, and a decode pass takes 30 ms
+for up to 8 tokens, which the CPU drafts beside it. See
+[the NPU notes](../../npu.md). Without AVX-512 (Windows) the front end is
+slower and drafts run on the NPU: with those paths off, the 10 s clip took
+667 ms, its first text 186 ms.

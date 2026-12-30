@@ -7,6 +7,7 @@
 #include <gufo/ext/gguf_reader.hpp>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "src/families/qwen/qwen4exp_model/rope_scaling.hpp"
@@ -55,12 +56,21 @@ inline constexpr std::uint32_t kMaxKnownHcRank = [] {
   return widest;
 }();
 
+/// `general.architecture` of the family's own GGUF artifacts.
+inline constexpr std::string_view kGgufArchitecture = "qwen4exp";
+
 /// Architecture parameters of a `qwen4exp` GGUF artifact. Every value is read
 /// from the file; the fixed limits below only bound what this runtime was
 /// written and validated for (kKnownGeometries).
 struct Config {
   static constexpr std::uint32_t kMaxPleHeads = 16;
   static constexpr std::uint32_t kMaxPleNgram = 3;
+  /// Tokens and blocks one query selects; sparse attention sizes its list for
+  /// them.
+  static constexpr std::uint32_t kIndexerTopK = 2048;
+  static constexpr std::uint32_t kCompressRatio = 4;
+  static constexpr std::uint32_t kSelectedBlocks =
+      kIndexerTopK / kCompressRatio;
 
   std::uint32_t num_layers{0};      ///< Trunk layers (MTP block excluded).
   std::uint32_t num_layers_all{0};  ///< block_count, includes the MTP block.
@@ -207,11 +217,13 @@ struct Config {
     return std::nullopt;
   }
 
-  /// Reads and validates the `qwen4exp.*` metadata. `require_trunk` rejects
-  /// draft-only sidecars; the MTP sidecar is read with it false.
+  /// Reads and validates the `<architecture>.*` metadata. `require_trunk`
+  /// rejects draft-only sidecars; the MTP sidecar is read with it false. A
+  /// model built on this trunk under its own GGUF architecture names that.
   [[nodiscard]] static std::optional<Config> FromGguf(
       const core::GgufReader& reader, bool require_trunk,
-      std::string* error_msg = nullptr);
+      std::string* error_msg = nullptr,
+      std::string_view architecture = kGgufArchitecture);
 
   /// Checks the runtime's structural limits and kernel geometry: what every
   /// artifact format must satisfy. FromGguf ends with it; a WeightSource

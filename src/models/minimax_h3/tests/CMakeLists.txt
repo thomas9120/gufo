@@ -26,6 +26,11 @@ gufo_add_test(minimax_h3_sampling_test
   LIBS gufo_core ${gufo_minimax_h3_test_libraries}
   LABELS cpu models minimax-h3 layout schedule rng quality)
 
+gufo_add_test(minimax_h3_lora_test
+  SOURCES h3_lora_test.cpp
+  LIBS gufo_core ${gufo_minimax_h3_test_libraries}
+  LABELS cpu models minimax-h3 lora safetensors)
+
 gufo_add_test(minimax_h3_presentation_test
   SOURCES presentation_test.cpp
   LIBS gufo_core ${gufo_minimax_h3_test_libraries}
@@ -36,6 +41,21 @@ gufo_add_test(minimax_h3_generation_test
   SOURCES generation_test.cpp
   LIBS gufo_core ${gufo_minimax_h3_test_libraries}
   LABELS cpu models minimax-h3 generation cli quality cancellation)
+
+# The production runner and probe on a fake HIP. A HIP build's library needs the
+# real one.
+if(NOT ENGINE_ENABLE_HIP)
+  gufo_add_test(minimax_h3_device_loss_test
+    SOURCES device_loss_test.cpp
+      ${PROJECT_SOURCE_DIR}/src/models/minimax_h3/provider.cpp
+      ${PROJECT_SOURCE_DIR}/src/ext/device_probe.cpp
+    LIBS gufo_minimax_h3
+    LABELS cpu models minimax-h3 failure-injection)
+  target_compile_definitions(minimax_h3_device_loss_test PRIVATE ENGINE_ENABLE_HIP=1)
+  target_include_directories(minimax_h3_device_loss_test BEFORE PRIVATE
+    ${PROJECT_SOURCE_DIR}/tests/runtime/cache/fake_hip
+    ${PROJECT_BINARY_DIR}/extensions/gufo)
+endif()
 
 add_executable(minimax_h3_video_vae_test video_vae_test.cpp)
 target_link_libraries(minimax_h3_video_vae_test PRIVATE gufo_core ${gufo_minimax_h3_test_libraries})
@@ -48,6 +68,12 @@ gufo_add_test(minimax_h3_media_test
   SOURCES media_test.cpp
   LIBS gufo_core ${gufo_minimax_h3_test_libraries}
   LABELS cpu models minimax-h3 video audio ffmpeg mux quality
+  SKIP_RETURN_CODE 77)
+
+gufo_add_test(minimax_h3_references_test
+  SOURCES h3_references_test.cpp
+  LIBS gufo_core ${gufo_minimax_h3_test_libraries}
+  LABELS cpu models minimax-h3 video audio ffmpeg quality
   SKIP_RETURN_CODE 77)
 
 if(NOT ENGINE_ENABLE_HIP OR NOT TARGET gufo_minimax_h3_hip)
@@ -91,6 +117,15 @@ add_test(NAME minimax_h3_sampling_hip_test
 set_tests_properties(minimax_h3_sampling_hip_test PROPERTIES
   LABELS "gpu;hip;rdna35;minimax-h3;sampling;euler;analytic")
 
+add_executable(minimax_h3_lora_hip_test h3_lora_hip_test.hip)
+target_link_libraries(minimax_h3_lora_hip_test PRIVATE
+  gufo_core gufo_minimax_h3 gufo_minimax_h3_hip hip::host)
+add_test(NAME minimax_h3_lora_hip_test
+  COMMAND minimax_h3_lora_hip_test
+  WORKING_DIRECTORY ${PROJECT_BINARY_DIR})
+set_tests_properties(minimax_h3_lora_hip_test PROPERTIES
+  LABELS "gpu;hip;rdna35;minimax-h3;lora;analytic")
+
 add_executable(minimax_h3_dit_hip_test dit_hip_test.hip)
 target_compile_definitions(minimax_h3_dit_hip_test PRIVATE
   GUFO_H3_SOURCE_MANIFEST="${h3_manifest}")
@@ -106,6 +141,13 @@ add_test(NAME minimax_h3_dit_block0_real
   WORKING_DIRECTORY ${PROJECT_BINARY_DIR})
 set_tests_properties(minimax_h3_dit_block0_real PROPERTIES
   LABELS "gpu;hip;rdna35;minimax-h3;dit;external-model;slow"
+  SKIP_RETURN_CODE 77)
+# 142,560 rows, longer than any video without references.
+add_test(NAME minimax_h3_dit_block0_long
+  COMMAND minimax_h3_dit_hip_test --real 270
+  WORKING_DIRECTORY ${PROJECT_BINARY_DIR})
+set_tests_properties(minimax_h3_dit_block0_long PROPERTIES
+  LABELS "gpu;hip;rdna35;minimax-h3;dit;external-model;very-slow"
   SKIP_RETURN_CODE 77)
 
 add_executable(minimax_h3_denoiser_hip_test denoiser_hip_test.hip)
@@ -175,6 +217,19 @@ add_test(NAME minimax_h3_vision_tower_real
   WORKING_DIRECTORY ${PROJECT_BINARY_DIR})
 set_tests_properties(minimax_h3_vision_tower_real PROPERTIES
   LABELS "gpu;hip;rdna35;minimax-h3;vision;tower;quality;external-model;slow"
+  SKIP_RETURN_CODE 77)
+
+# The tensors come from tools/h3/h3_reference_golden.py.
+add_executable(minimax_h3_references_hip_test h3_references_hip_test.cpp)
+target_compile_definitions(minimax_h3_references_hip_test PRIVATE
+  GUFO_H3_SOURCE_MANIFEST="${h3_manifest}")
+target_link_libraries(minimax_h3_references_hip_test PRIVATE
+  gufo_core gufo_minimax_h3 gufo_minimax_h3_hip hip::host)
+add_test(NAME minimax_h3_references_real
+  COMMAND minimax_h3_references_hip_test
+  WORKING_DIRECTORY ${PROJECT_BINARY_DIR})
+set_tests_properties(minimax_h3_references_real PROPERTIES
+  LABELS "gpu;hip;rdna35;minimax-h3;references;quality;external-model;slow"
   SKIP_RETURN_CODE 77)
 
 add_executable(minimax_h3_audio_vae_hip_test audio_vae_hip_test.hip)

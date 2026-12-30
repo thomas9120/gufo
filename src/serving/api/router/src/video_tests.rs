@@ -55,6 +55,10 @@ unsafe extern "C" fn new_id(
     true
 }
 
+unsafe extern "C" fn device_lost(_: *mut c_void) -> bool {
+    false
+}
+
 unsafe extern "C" fn parameters_json(
     _: *mut c_void,
     _: *mut c_void,
@@ -64,6 +68,32 @@ unsafe extern "C" fn parameters_json(
     // SAFETY: the store's writer and its context.
     unsafe { write(out, b"{}".as_ptr(), 2) };
     true
+}
+
+/// Refuses a file that starts with "bad"; the others have five seconds of sound.
+unsafe extern "C" fn check_references(
+    _: *mut c_void,
+    _: *mut c_void,
+    paths: *const GufoVideoJobsBytes,
+    count: usize,
+    seconds: Option<GufoVideoJobsBytesFn>,
+    seconds_out: *mut c_void,
+    message: GufoVideoJobsBytesFn,
+    out: *mut c_void,
+) -> c_int {
+    // SAFETY: the store passes `count` paths.
+    let paths = unsafe { gufo_ffi::input(paths, count) }.unwrap();
+    for path in paths {
+        let path = String::from_utf8(bytes(path).to_vec()).unwrap();
+        if fs::read(path).unwrap().starts_with(b"bad") {
+            say(message, out, b"a bad clip");
+            return 0;
+        }
+    }
+    if let Some(seconds) = seconds {
+        say(seconds, seconds_out, b"5");
+    }
+    1
 }
 
 unsafe extern "C" fn generate(
@@ -139,6 +169,10 @@ unsafe extern "C" fn preset(
             pause_refusal(false);
         }
         b"exact" => {}
+        b"turbo" => {
+            parameters.preset = b"turbo-512".to_vec();
+            parameters.evaluations = 6;
+        }
         name => {
             say(message, out, name);
             return 0;
@@ -178,7 +212,12 @@ unsafe extern "C" fn validate(
     out: *mut c_void,
 ) -> c_int {
     // SAFETY: the route passes valid parameters.
-    match unsafe { (*parameters).frames } {
+    let (frames, evaluations) = unsafe { ((*parameters).frames, (*parameters).evaluations) };
+    match frames {
+        _ if evaluations < 5 => {
+            say(message, out, format!("{evaluations} steps").as_bytes());
+            0
+        }
         1 => {
             say(message, out, b"the check threw");
             -1
@@ -247,6 +286,7 @@ const PROVIDER: GufoVideoProvider = GufoVideoProvider {
     duration_frames: Some(duration),
     validate: Some(validate),
     read_image_url: Some(read_image_url),
+    read_reference_url: Some(read_image_url),
     is_image: Some(is_image),
     payload: Some(payload),
 };
@@ -259,10 +299,10 @@ struct Store {
 
 impl Store {
     fn new(name: &str) -> Self {
-        Self::with(name, PROVIDER)
+        Self::with(name, PROVIDER, false)
     }
 
-    fn with(name: &str, provider: GufoVideoProvider) -> Self {
+    fn with(name: &str, provider: GufoVideoProvider, loras: bool) -> Self {
         let root = std::env::temp_dir().join(format!("gufo-video-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let counts = Box::<Counts>::default();
@@ -272,7 +312,9 @@ impl Store {
             now: Some(now),
             new_id: Some(new_id),
             parameters_json: Some(parameters_json),
+            check_references: Some(check_references),
             generate: Some(generate),
+            device_lost: Some(device_lost),
             release: Some(release),
             log: Some(log),
         };
@@ -282,6 +324,7 @@ impl Store {
             artifact_ttl_seconds: 3600,
             aliases: std::ptr::null(),
             aliases_len: 0,
+            loras,
         };
         // SAFETY: both structs are valid, the callbacks are static, and
         // `counts` outlives the store.
@@ -380,10 +423,73 @@ fn what_the_model_answers() {
     assert!(with(r#""last_frame":"data:none""#).1.contains("'last_frame' could not be read"));
     assert_eq!(with(r#""first_frame":"data:big","last_frame":"data:x""#).0, 202);
 
+    // References, from data URLs or a form's files.
+    assert_eq!(with(r#""references":["data:x","data:big"],"gufo":{"aspect_ratio":"9:16"}"#).0, 202);
+    assert_eq!(with(r#""references":["data:throws"]"#), raised("the reader threw"));
+    for members in [r#""references":["data:x","data:none"]"#, r#""references":["data:x","file"]"#] {
+        let (status, text) = with(members);
+        assert_eq!(status, 400);
+        assert!(text.contains("reference 2 must be a file upload or a base64 data URL"), "{text}");
+        assert!(text.contains("invalid_references"), "{text}");
+    }
+    let form = |files: &[&str]| {
+        let mut body = String::new();
+        for (name, value) in [("model", "minimax-h3"), ("prompt", "p"), ("seconds", "5")] {
+            body +=
+                &format!("--x\r\nContent-Disposition: form-data; name={name}\r\n\r\n{value}\r\n");
+        }
+        for file in files {
+            body += &format!(
+                "--x\r\nContent-Disposition: form-data; name=references; filename=f\r\n\r\n\
+                 {file}\r\n"
+            );
+        }
+        let (status, body) = ask(&server, "POST", "/v1/videos", "", &(body + "--x--"));
+        (status, String::from_utf8(body).unwrap())
+    };
+    assert_eq!(form(&["one", "two"]).0, 202);
+    let (status, text) = form(&["one", "bad"]);
+    assert!(status == 400 && text.contains("a bad clip") && text.contains("invalid_references"));
+    assert!(form(&["one", ""]).1.contains("reference 2 must be"));
+
+    // Without a length, the references give it.
+    let (status, text) = post(&server, r#""references":["data:x"]"#);
+    assert!(status == 202 && text.contains(r#""seconds":"5""#), "{text}");
+    let (status, text) = post(&server, r#""references":["data:x"],"gufo":{"frames":124}"#);
+    assert!(status == 400 && text.contains("must match the aligned 'seconds'"), "{text}");
+
     let body = r#"{"model":"minimax-h3","prompt":"no payload","seconds":5}"#;
     let reply = ask(&server, "POST", "/v1/videos", "", body);
     assert_eq!(reply, (0, b"no payload".to_vec()));
     store.settle();
+}
+
+#[test]
+fn turbo_needs_a_lora() {
+    let turbo = |server: &Host, members: &str| {
+        let body = format!(r#"{{"model":"minimax-h3-turbo","prompt":"p","seconds":5{members}}}"#);
+        let (status, body) = ask(server, "POST", "/v1/videos", "", &body);
+        (status, String::from_utf8(body).unwrap())
+    };
+    let listed = |server: &Host| {
+        let (_, body) = ask(server, "GET", "/v1/models", "", "");
+        String::from_utf8(body).unwrap().matches("minimax-h3-turbo").count()
+    };
+    let plain = Store::new("plain");
+    let server = host(plain.jobs);
+    let (status, text) = turbo(&server, "");
+    assert!(status == 400 && text.contains("the turbo presets need a LoRA"), "{text}");
+    let named = post(&server, r#""seconds":5,"gufo":{"preset":"turbo"}"#);
+    assert!(named.0 == 400 && named.1.contains("the turbo presets need a LoRA"), "{}", named.1);
+    assert_eq!(listed(&server), 0);
+
+    let loras = Store::with("loras", PROVIDER, true);
+    let server = host(loras.jobs);
+    assert_eq!(turbo(&server, "").0, 202);
+    let (status, text) = turbo(&server, r#","gufo":{"steps":4}"#);
+    assert!(status == 400 && text.contains("4 steps"), "{text}");
+    assert_ne!(listed(&server), 0);
+    loras.settle();
 }
 
 #[test]
@@ -395,7 +501,7 @@ fn a_model_without_a_callback_raises() {
         GufoVideoProvider { read_image_url: None, ..PROVIDER },
         GufoVideoProvider { payload: None, ..PROVIDER },
     ] {
-        let store = Store::with("absent", provider);
+        let store = Store::with("absent", provider, false);
         let reply = post(&host(store.jobs), r#""seconds":5,"first_frame":"data:x""#);
         assert_eq!(reply, (0, "the video model gave no answer".to_owned()));
     }

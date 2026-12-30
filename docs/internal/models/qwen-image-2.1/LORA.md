@@ -18,6 +18,16 @@ for `Qwen/Qwen-Image-2.1`, used as is:
 | --- | --- |
 | `--lora NAME=PATH` | Repeatable. Names are 1–64 characters of `A-Z a-z 0-9 . _ -`. Every file is parsed and checked against the transformer at startup; an unsupported file stops the server with `<file>: <tensor>: <reason>`. |
 | `--lora-default NAME:SCALE` | Repeatable. Adapters applied, in this order, to requests that omit `loras`. |
+| `--lora-sigmas NAME:[shift:]S,S,...` | Repeatable, once per adapter. The noise schedule a few-step adapter was distilled for: 2 to 100 values that decrease from 1 and stay above 0. |
+
+Requests that apply an adapter with a schedule (at a nonzero scale) run it
+instead of the checkpoint's: the values as given, or with `shift:` after the
+base model's resolution-dependent exponential shift. Neither is stretched to the
+base schedule's terminal 0.02, which few-step adapters are not trained for
+(Diffusers `shift_terminal` null). `steps` must be omitted or equal the number
+of values, `strength` runs the tail of the schedule, and adapters with different
+schedules cannot be combined. Turbo keeps its own schedule, so the server
+refuses to start. Values per published adapter: [LoRA](../../../lora.md#image-adapters).
 
 Generation JSON and edit multipart forms accept `loras`, a list applied in
 order (in multipart forms, the field value is this JSON text):
@@ -87,14 +97,17 @@ FP32 checkpoint tensor is rounded once at upload and once more after merging.
 Kernels, step time and resident weight memory are those of the base model;
 merge scratch comes from the runtime's bounded buffer pool and is reused.
 When the selected set changes, the weights whose adapter terms change are
-rebuilt from the checkpoint before the request starts, never by subtracting,
-so returning to a previous set or to none is bit-identical; the request log
-reports this as `lora_ms`. Rebuilt weights stream from the safetensors files
-through the same bounded upload as the first load (on the first switch, the
-rest of the transformer comes with them), not through the file mapping, so a
-switch does not grow the host working set on Windows. If a switch fails or is
-cancelled, the remaining weights rebuild with the new set on first use, or
-before the next request that selects it.
+rebuilt from the checkpoint, never by subtracting, so returning to a previous
+set or to none is bit-identical. They stream from the safetensors files through
+the same bounded upload as the first load, not through the file mapping, so a
+switch does not grow the host working set on Windows. The request does not wait
+for all of them: it encodes the prompt while the first ones arrive, and each
+transformer block of the first step waits only for its own weights. Its
+denoising time therefore includes the switch, and `lora_ms` in the request log
+is only the time to drop the old weights. The text encoder does not depend on
+adapters, so what it computed for the last prompt and its references stays
+usable after a switch. If a switch fails or is cancelled, the remaining weights
+rebuild with the new set in the next request that selects it.
 Without `--lora`, generation is unchanged and pixel-identical to a server
 without adapter support. With adapters, the merged weights are qualified
 against an FP64 reference separately from the base model; see

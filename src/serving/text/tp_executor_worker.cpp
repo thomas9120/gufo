@@ -27,6 +27,7 @@
 
 namespace gufo::server {
 using tp_detail::DigestTpContext;
+using tp_detail::DigestTpLora;
 using tp_detail::DrawFromWire;
 using tp_detail::EncodeDescriptors;
 using tp_detail::Hex;
@@ -57,8 +58,14 @@ struct TpExecutor::Request {
 
   std::vector<TextRunnerToken> prompt;
   bool stop_at_eos{true};
+  [[nodiscard]] bool lora_active() const noexcept {
+    return lora != nullptr && lora->terms != nullptr && !lora->terms->empty();
+  }
+
   /// The request's prompt context (its images), rebuilt from `kSingle`.
   std::shared_ptr<const TextPromptContext> images;
+  /// The request's resolved LoRA selection, rebuilt from `kSingle`.
+  LoraSnapshot lora;
   /// Under greedy decoding the logits are bit-identical on both ranks, so rank
   /// 1's own choice must equal every token rank 0 advances. Rank 0's token is
   /// what both ranks feed, so without this check a numerical divergence (the
@@ -209,6 +216,13 @@ public:
     if (!socket_->Send({.kind = TpBulkKind::kCeiling, .first = ceiling}, {},
                        &error)) {
       throw std::runtime_error("TP bulk cache ceiling failed: " + error);
+    }
+  }
+  /// This rank can run calls (`TpBulkKind::kReady`).
+  void SendReady() {
+    std::string error;
+    if (!socket_->Send({.kind = TpBulkKind::kReady}, {}, &error)) {
+      throw std::runtime_error("TP bulk ready notice failed: " + error);
     }
   }
   void Start() {
@@ -435,6 +449,17 @@ void TpExecutor::RunStored(const TpInstruction& job) {
       throw std::runtime_error("device transfer failed");
     }
   };
+  if (job.op == TpInstructionOp::kStash && job.count != 0) {
+    // Rank 0 copies a checkpoint kept inside the last prefill.
+    if (kept_state_ != job.state) {
+      throw std::logic_error("TP stash names no kept checkpoint");
+    }
+    auto live = job;
+    live.count = 0;
+    tp_->ReadPrefillCapture(StateFor(job.state), job.count - 1,
+                            [&] { RunStored(live); });
+    return;
+  }
   if (job.op == TpInstructionOp::kStash) {
     const std::size_t rows = whole ? 1 : job.end - job.first;
     const cache::PayloadRequest request{
@@ -653,12 +678,24 @@ bool TpExecutor::FinishPeerStore(std::chrono::milliseconds bound,
   return notices;
 }
 
+std::size_t PeerCacheOffer(const ext::TextRunnerResourceClaim& claim,
+                           std::size_t sessions) {
+  const auto ceiling = claim.retained_snapshot_ceiling_bytes.value_or(
+      claim.retained_snapshot_capacity_bytes.value_or(0));
+  return claim.expert_cache.store
+             ? std::min(ceiling, ext::AutomaticRetainedBytes(claim, sessions))
+             : ceiling;
+}
+
 TpExecutor::TpExecutor(
     std::shared_ptr<TextModelRunner> runner, std::size_t state_count,
     std::shared_ptr<TpBulkSocket> bulk, std::shared_ptr<TpCallScope> scope,
     cache::TpPeerStoreOptions store, std::optional<std::size_t> load_read_ahead,
-    bool peer_budget, std::chrono::milliseconds budget_timeout)
-    : runner_(std::move(runner)), scope_(std::move(scope)) {
+    bool peer_budget, std::chrono::milliseconds budget_timeout,
+    std::shared_ptr<const TextLoraRegistry> lora_registry)
+    : runner_(std::move(runner)),
+      lora_registry_(std::move(lora_registry)),
+      scope_(std::move(scope)) {
   if (runner_ == nullptr || state_count == 0 || bulk == nullptr) {
     throw std::invalid_argument(
         "TP executor needs a runner, a state and a bulk connection");
@@ -694,16 +731,14 @@ TpExecutor::TpExecutor(
   choices_.resize(states_.size());
   // As rank 0's cache does: backing is sized and committed once the slots
   // exist, from what the host still holds then.
-  const auto ceiling = [&] {
-    const auto claim = runner_->ResourceClaim();
-    const auto measured = claim.retained_snapshot_capacity_bytes.value_or(0);
-    return claim.retained_snapshot_ceiling_bytes.value_or(measured);
-  }();
+  const auto claim = runner_->ResourceClaim();
+  const auto ceiling = claim.retained_snapshot_ceiling_bytes.value_or(
+      claim.retained_snapshot_capacity_bytes.value_or(0));
   // Rank 0 commits its cache's backing once its slots exist too; in
   // automatic mode it sizes that backing within this ceiling.
   std::vector<EarlyNotice> early;
   if (peer_budget) {
-    bulk_->SendCeiling(ceiling);
+    bulk_->SendCeiling(PeerCacheOffer(claim, state_count));
     store.ram_bytes = bulk_->ReceiveBudget(&early, budget_timeout);
   }
   // Only the host's ceiling bounds it here: in automatic mode rank 0 uses
@@ -728,6 +763,9 @@ TpExecutor::TpExecutor(
   Logger::Info("tp", "event=tp_peer_store_configured ram_bytes=" +
                          std::to_string(store.ram_bytes) + " disk_mirror=" +
                          (store.disk_directory.empty() ? "off" : "on"));
+  // Rank 0's cache does the same for its own experts, if it streams them.
+  FitExpertCache(*runner_, claim.expert_cache, *resources_, store.ram_bytes,
+                 store.ram_bytes);
   const bool disk_tier = !store.disk_directory.empty();
   store_ = std::make_unique<cache::TpPeerStore>(resources_->allocate,
                                                 std::move(store));
@@ -757,9 +795,40 @@ TpExecutor::TpExecutor(
   // otherwise build its own inside the first constrained request, while rank 0
   // waits for it in the request's first exchange.
   (void)runner_->PrepareConstraintVocabulary();
+  if (claim.expert_cache.store) {
+    relief_thread_ = std::jthread(
+        [this, relief = ExpertCacheRelief(claim.expert_cache.store)](
+            std::stop_token stop) { RelieveExperts(std::move(stop), relief); });
+  }
+  if (peer_budget) {
+    bulk_->SendReady();
+  }
 }
 
 TpExecutor::~TpExecutor() = default;
+
+void TpExecutor::RelieveExperts(std::stop_token stop,
+                                ExpertCacheRelief relief) {
+  // The scheduler's idle interval on rank 0.
+  constexpr std::chrono::seconds kInterval{1};
+  std::condition_variable_any wake;
+  std::unique_lock<std::mutex> lock(execute_mutex_);
+  while (!stop.stop_requested()) {
+    (void)wake.wait_for(lock, stop, kInterval, [] { return false; });
+    if (stop.stop_requested() || !requests_.empty()) {
+      continue;
+    }
+    try {
+      auto sample = ext::SampleHostMemory();
+      if (const auto reserve = relief.Reserve(sample)) {
+        sample = relief.Sample(sample, *reserve);
+        relief.Relieve(sample, *reserve, ext::SampleHostMemory);
+      }
+    } catch (...) {
+      // Keeping that memory until the next interval is still correct.
+    }
+  }
+}
 
 bool TpExecutor::TakeIndex(const TpControlCommand& command,
                            std::string* error) {
@@ -845,6 +914,7 @@ bool TpExecutor::Execute(const TpControlCommand& command,
                          const Respond& respond, std::string* error) {
   // Anything that escapes a call's own handling breaks the pair, as a
   // protocol failure does: a caller cannot tell how far the command got.
+  const std::lock_guard<std::mutex> lock(execute_mutex_);
   try {
     return ExecuteCommand(command, respond, error);
   } catch (const std::exception& exception) {
@@ -873,6 +943,12 @@ bool TpExecutor::ExecuteCommand(const TpControlCommand& command,
     return false;
   }
   const auto& instruction = command.instruction;
+  // Kept checkpoints serve only the copies that follow their prefill.
+  if (RunsForward(instruction.op) ||
+      (instruction.op != TpInstructionOp::kStash &&
+       kept_state_ == instruction.state)) {
+    kept_state_.reset();
+  }
   // Rank 0 sends a multi-token decode only with its draft counts: without
   // them each rank would choose its own cycle width.
   if ((instruction.op == TpInstructionOp::kDecode && instruction.drafts == 0) ||
@@ -960,6 +1036,32 @@ bool TpExecutor::Open(const TpControlCommand& begin, std::string* error) {
     }
     prompt.push_back(static_cast<TextRunnerToken>(token));
   }
+  // A LoRA selection rank 1 cannot resolve breaks the pair: rank 0 already
+  // validated it against the same registered adapters.
+  LoraSnapshot lora;
+  if (!begin.lora.empty()) {
+    std::string lora_error;
+    if (lora_registry_ == nullptr) {
+      lora_error = "rank 1 has no registered LoRA adapters";
+    } else {
+      try {
+        lora = lora_registry_->ResolveExplicit(begin.lora);
+      } catch (const std::exception& exception) {
+        lora_error = exception.what();
+      }
+    }
+    if (!lora_error.empty()) {
+      const auto reason =
+          "TP request " + std::to_string(begin.sequence) +
+          " has a LoRA selection rank 1 could not resolve: " + lora_error;
+      if (scope_ != nullptr) {
+        // Rank 0 may already wait in the request's first exchange.
+        scope_->Abort(reason);
+      }
+      SetError(error, reason);
+      return false;
+    }
+  }
   // A reasoning budget rank 1 cannot rebuild fails the request, not the pair.
   // A constraint it cannot rebuild breaks the pair: rank 0 builds it from the
   // same source with the same code, so the ranks have diverged, and rank 0
@@ -1036,6 +1138,7 @@ bool TpExecutor::Open(const TpControlCommand& begin, std::string* error) {
                     exception.what());
     }
   }
+  request->lora = std::move(lora);
   requests_.emplace(begin.sequence, std::move(request));
   return true;
 }
@@ -1043,13 +1146,18 @@ bool TpExecutor::Open(const TpControlCommand& begin, std::string* error) {
 bool TpExecutor::ExecuteIdle(const TpInstruction& instruction,
                              std::string* error) {
   if (instruction.op != TpInstructionOp::kInvalidate &&
-      instruction.op != TpInstructionOp::kPromptContext) {
+      instruction.op != TpInstructionOp::kPromptContext &&
+      instruction.op != TpInstructionOp::kInstallLora) {
     SetError(error, "TP worker received a model call outside a request");
     return false;
   }
   try {
     if (instruction.op == TpInstructionOp::kPromptContext) {
       runner_->SetPromptContext(StateFor(instruction.state), nullptr);
+    } else if (instruction.op == TpInstructionOp::kInstallLora) {
+      if (auto* capability = runner_->TextLora()) {
+        capability->Install(StateFor(instruction.state), nullptr);
+      }
     } else {
       // A restore rank 0 abandoned leaves the slot refusing execution; this
       // rank's adapter makes it an empty slot again.
@@ -1186,6 +1294,18 @@ bool TpExecutor::ExecuteCall(std::uint64_t sequence, Request& request,
         DigestTpContext(request.digest, request.images);
         runner_->SetPromptContext(state, request.images);
         break;
+      case TpInstructionOp::kInstallLora: {
+        const auto terms =
+            request.lora != nullptr ? request.lora->terms : nullptr;
+        DigestTpLora(request.digest, terms);
+        auto* capability = runner_->TextLora();
+        if (capability == nullptr) {
+          throw std::invalid_argument(
+              "TP worker runner does not support text LoRA");
+        }
+        capability->Install(state, terms);
+        break;
+      }
       case TpInstructionOp::kInvalidate:
         state.Invalidate();
         break;
@@ -1208,8 +1328,15 @@ bool TpExecutor::ExecuteCall(std::uint64_t sequence, Request& request,
                     request.prompt.size() - instruction.prompt_size)));
         // Rank 0's plan of the pass's shape, which it chose from its own
         // free memory.
+        std::vector<std::size_t> boundaries;
+        for (const auto& [component, rows] : instruction.positions) {
+          boundaries.push_back(rows);
+        }
         const auto step =
-            instruction.prefill_plan != 0
+            !boundaries.empty()
+                ? tp_->PrefillKeeping(state, prefill_prompt, instruction.offset,
+                                      instruction.count, boundaries)
+            : instruction.prefill_plan != 0
                 ? tp_->PrefillPlanned(state, prefill_prompt, instruction.offset,
                                       instruction.count,
                                       instruction.prefill_plan - 1)
@@ -1217,6 +1344,9 @@ bool TpExecutor::ExecuteCall(std::uint64_t sequence, Request& request,
                                    instruction.count);
         DigestTpPrefill(request.digest, step,
                         runner_->CheckpointPosition(state));
+        if (!boundaries.empty()) {
+          kept_state_ = instruction.state;
+        }
         // Rank 0 selects next.
         choose = request.greedy && step.decode_ready;
         break;
@@ -1254,6 +1384,12 @@ bool TpExecutor::ExecuteCall(std::uint64_t sequence, Request& request,
   } catch (const sampling::ConstraintRuntimeError&) {
     mirrored_failure = instruction.op == TpInstructionOp::kDecode &&
                        request.sampler.config().constraint != nullptr;
+    call_error = "rank 1 " + std::string(OpName(instruction.op)) +
+                 " failed: " + Describe(std::current_exception());
+    DigestTpFailure(request.digest);
+    request.Note(call_error);
+  } catch (const sampling::NonfiniteLogits&) {
+    mirrored_failure = forward && request.lora_active();
     call_error = "rank 1 " + std::string(OpName(instruction.op)) +
                  " failed: " + Describe(std::current_exception());
     DigestTpFailure(request.digest);
@@ -1416,6 +1552,9 @@ bool TpExecutor::ExecuteBatch(const TpInstruction& instruction,
           decode && std::ranges::any_of(members, [](const Request* member) {
             return member->sampler.config().constraint != nullptr;
           });
+    } catch (const sampling::NonfiniteLogits&) {
+      mirrored_failure = std::ranges::any_of(
+          members, [](const Request* member) { return member->lora_active(); });
     } catch (...) {
     }
     batch_error = "rank 1 " + std::string(OpName(instruction.op)) +
@@ -1431,7 +1570,8 @@ bool TpExecutor::ExecuteBatch(const TpInstruction& instruction,
        ++index) {
     batch_error = UnsharedMemberFailure(
         index, failures[index],
-        decode && members[index]->sampler.config().constraint != nullptr);
+        decode && members[index]->sampler.config().constraint != nullptr,
+        members[index]->lora_active());
   }
   if (!batch_error.empty() && !mirrored_failure && scope_ != nullptr) {
     // As in ExecuteCall: rank 0 may wait in an exchange this rank never made.

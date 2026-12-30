@@ -520,12 +520,10 @@ gid 256:
   exit=2 usage=0
   reserve=4294967296 trace=0 events=0 backend=0
 lora:
-  | Error: TP=2 does not serve LoRA adapters yet
-  exit=2 usage=0
+  exit=0 usage=0
   reserve=4294967296 trace=0 events=0 backend=0
 lora off:
-  | Error: TP=2 does not serve LoRA adapters yet
-  exit=2 usage=0
+  exit=0 usage=0
   reserve=4294967296 trace=0 events=0 backend=0
 from fault 0:
   | Error: TP=2 requires --tp-token-file
@@ -541,10 +539,6 @@ from fault 2:
   reserve=4294967296 trace=0 events=0 backend=0
 from fault 3:
   | Error: --tp-gid-index must be at most 255
-  exit=2 usage=0
-  reserve=4294967296 trace=0 events=0 backend=0
-from fault 4:
-  | Error: TP=2 does not serve LoRA adapters yet
   exit=2 usage=0
   reserve=4294967296 trace=0 events=0 backend=0
 === text tp addresses ===
@@ -895,8 +889,9 @@ a refused load:
 a load that throws:
   | [INFO] [gpu] event=queue_budget ...
   | [INFO] [loader] event=load_started kind=text artifact=<base>/model.gguf rss_mib=N host_available_mib=N
+  | Error loading model '<base>/model.gguf': the fake runner threw
   | [ERROR] [loader] event=load_failed kind=text rss_mib=N host_available_mib=N
-  threw the fake runner threw
+  exit=1 usage=0
   runner: model=<base>/model.gguf reader=1 context=0 sessions=1 yarn=0 mmproj=''
   draft: disabled off=0 model='' max=7 min=1 policy='' dflash=0
   cache: ram=1,0 disk='',8589934592,0,0

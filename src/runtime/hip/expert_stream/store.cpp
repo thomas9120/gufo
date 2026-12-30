@@ -33,6 +33,7 @@
 #include "src/platform/os/mapped_file.hpp"
 #include "src/platform/os/os_info.hpp"
 #include "src/platform/os/pages.hpp"
+#include "src/runtime/distributed/tp_communicator.hpp"
 #include "src/runtime/hip/address_space.hpp"
 #include "src/runtime/hip/admission_query.hpp"
 #include "src/runtime/hip/expert_stream/file_reads.hpp"
@@ -41,6 +42,7 @@
 #include "src/runtime/hip/remap_barrier_device.hpp"
 #include "src/runtime/logging/logging.hpp"
 #include "src/runtime/mem/ledger.hpp"
+#include "src/runtime/mem/releasable.hpp"
 #include "src/runtime/mem/remap_barrier.hpp"
 
 namespace gufo::expert_stream {
@@ -261,28 +263,6 @@ constexpr uint32_t kNoSlot = std::numeric_limits<uint32_t>::max();
  * no invalidation and the order among untouched slots is the scan's. */
 constexpr size_t kVictims = 128;
 constexpr uint64_t kVictimsTicks = 512;
-constexpr uint32_t kNoLayer = std::numeric_limits<uint32_t>::max();
-
-/* A prediction window: the layer the next prepare handles (low 32 bits) and
- * the count of windows opened before it (high 32 bits). Its parity picks the
- * prefetch half its jobs write, so consecutive windows use different halves
- * whatever the layer count: where an odd number of layers wraps to layer 0,
- * layer parity would give the last layer and the first the same half. */
-constexpr uint64_t window_of(uint64_t sequence, uint32_t layer) {
-  return sequence << 32 | layer;
-}
-constexpr uint32_t window_layer(uint64_t window) {
-  return static_cast<uint32_t>(window);
-}
-constexpr uint32_t window_half(uint64_t window) {
-  return static_cast<uint32_t>(window >> 32) & 1;
-}
-/* The window after `window`, for `layer`. */
-constexpr uint64_t window_next(uint64_t window, uint32_t layer) {
-  return window_of((window >> 32) + 1, layer);
-}
-/* Matches no job: jobs target layers below kNoLayer. */
-constexpr uint64_t kNoWindow = ~0ull;
 
 struct Entry {
   /* Atomic: the prefetch submission thread reads the target layer's slots
@@ -329,7 +309,13 @@ struct Source {
   platform::PlatformFile file = platform::kInvalidFile;
   platform::PlatformFile direct = platform::kInvalidFile;
   uint64_t offset = 0;
-  uint64_t bytes = 0;  // one expert
+  uint64_t bytes = 0;   // one expert
+  uint64_t stride = 0;  // file bytes from one expert to the next
+  uint64_t at(uint32_t expert) const {
+    return offset + uint64_t{expert} * stride;
+  }
+  /* Whether the experts lie back to back, so neighbours read as one span. */
+  bool contiguous() const { return stride == bytes; }
 };
 
 /* An expert projection's tail in the optional MODEL.gguf.expert-tails file
@@ -349,6 +335,7 @@ struct Prediction {
   const int32_t* ids = nullptr;
   uint32_t count = 0;
   bool wide = false;
+  bool decode = false;
 };
 
 void PredictWork(Store::Impl* store);
@@ -481,6 +468,10 @@ struct Store::Impl {
   std::vector<std::array<TailSource, kMaxPieces>> tail;  // per layer
   platform::PlatformFile tail_file = platform::kInvalidFile;
   platform::PlatformFile tail_direct = platform::kInvalidFile;
+  /* Reads in flight per decode prediction (Store::DecodePrefetchTasks),
+   * set at creation or by the seed's measured rate; read by the prediction
+   * thread. */
+  std::atomic<uint32_t> decode_tasks{0};
   std::vector<Slot> slots;
   /* Slot sizes: the distinct per-layer expert sizes, ascending. The builds
    * mix block types, so one largest-expert slot size wasted 14-16% of the
@@ -657,6 +648,8 @@ struct Store::Impl {
       range.mapped = static_cast<uint64_t>(chunk.base - range.base);
       range.used = chunk.class_used;
     }
+    if (!dedicated_heap)
+      mem::ReleasableMemory::Process().Remove(chunk.bytes);
     chunks.pop_back();
   }
 
@@ -763,7 +756,8 @@ struct Store::Impl {
           (void)hipGetLastError();
           return false;
         }
-      } else if (gufo::hip::AllocateManaged(&allocation, bytes) != hipSuccess) {
+      } else if (gufo::hip::AllocateUncountedManaged(&allocation, bytes) !=
+                 hipSuccess) {
         return false;
       }
       chunk.base = static_cast<uint8_t*>(allocation);
@@ -771,6 +765,8 @@ struct Store::Impl {
       first = chunk.base;
     }
     const uint64_t bytes = count * slot_bytes;
+    if (!dedicated_heap)
+      mem::ReleasableMemory::Process().Add(chunk.bytes);
     chunks.push_back(std::move(chunk));
     chunk_first.push_back(static_cast<uint32_t>(slots.size()));
     stats.cache_bytes += bytes;
@@ -1078,6 +1074,8 @@ struct Store::Impl {
 Store::Store(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
 Store::~Store() = default;
 
+static void set_decode_tasks(Store::Impl* store);
+
 std::unique_ptr<Store> Store::Create(const Layout& layout,
                                      const Policy& policy) {
   const char* tag = policy.log_tag.c_str();
@@ -1091,7 +1089,8 @@ std::unique_ptr<Store> Store::Create(const Layout& layout,
   for (const auto& pieces : layout.layers) {
     valid = valid && pieces.size() == layout.pieces;
     for (const Piece& piece : pieces)
-      valid = valid && platform::FileValid(piece.file) && piece.bytes;
+      valid = valid && platform::FileValid(piece.file) && piece.bytes &&
+              (!piece.stride || piece.stride >= piece.bytes);
   }
   if (!valid) {
     gufo::server::Logger::LogFormatted(gufo::server::LogLevel::kError, tag,
@@ -1115,6 +1114,7 @@ std::unique_ptr<Store> Store::Create(const Layout& layout,
   if (!store)
     return nullptr;
   store->policy = policy;
+  set_decode_tasks(store);
   store->n_layer = n_layer;
   store->n_expert = layout.experts;
   store->top_k = layout.top_k;
@@ -1173,6 +1173,7 @@ std::unique_ptr<Store> Store::Create(const Layout& layout,
       src.direct = handles.direct;
       src.offset = piece.offset;
       src.bytes = piece.bytes;
+      src.stride = piece.stride ? piece.stride : piece.bytes;
       max_bytes[p] = std::max(max_bytes[p], src.bytes);
       combined += src.bytes;
       store->stats.total_expert_bytes += src.bytes * store->n_expert;
@@ -1258,6 +1259,15 @@ std::unique_ptr<Store> Store::Create(const Layout& layout,
         static_cast<double>(store->available_memory()) / kGiB,
         static_cast<double>(*dedicated) / kGiB,
         static_cast<double>(AvailableMemory()) / kGiB);
+  } else if (!store->device_pages && !platform::DevicePagesUseHostMemory()) {
+    if (const auto local = gufo::hip::QueryDeviceLocalBudget())
+      gufo::server::Logger::LogFormatted(
+          gufo::server::LogLevel::kInfo, tag,
+          "expert cache in host memory, of which Windows lets the GPU use "
+          "%.2f GiB; more Variable Graphics Memory than the current %.2f GiB "
+          "makes room for a larger cache",
+          static_cast<double>(local->shared_bytes) / kGiB,
+          static_cast<double>(local->dedicated_bytes) / kGiB);
   }
   // A cache that lost pages maps new ones at the same addresses, which must
   // wait for the device's work (RemapBarrier), as Gufo's page pool does.
@@ -1360,9 +1370,10 @@ bool Store::AttachTails(const char* path) {
       const uint32_t file = read_le<uint32_t>(h + pos + 32);
       const Source& src = store->source[l][p];
       const std::optional<uint64_t> size = platform::FileSizeBytes(src.file);
-      ok = bytes == src.bytes && base == src.offset && cut > 0 && cut < bytes &&
-           padded >= bytes - cut && file < n_files && size &&
-           *size == file_size[file];
+      // A tails file cuts whole experts: a part of each has no tail in it.
+      ok = src.contiguous() && bytes == src.bytes && base == src.offset &&
+           cut > 0 && cut < bytes && padded >= bytes - cut && file < n_files &&
+           size && *size == file_size[file];
       tail[l][p].cut = cut;
       tail[l][p].stride = padded;  // the piece size; the record stride follows
     }
@@ -1403,8 +1414,7 @@ bool Store::AttachTails(const char* path) {
       const uint64_t n = src.bytes - t.cut;
       a.resize(n);
       b.resize(n);
-      ok = read_all(src.file, a.data(), n,
-                    src.offset + (uint64_t)e * src.bytes + t.cut) &&
+      ok = read_all(src.file, a.data(), n, src.at(e) + t.cut) &&
            read_all(tails, b.data(), n, t.first + (uint64_t)e * t.stride) &&
            a == b;
     }
@@ -1435,9 +1445,10 @@ namespace {
 bool prepare(Store::Impl* store, uint32_t layer, const int32_t* routes,
              uint32_t n_tokens, const void** tables,
              bool (*overlap)(void*, const Overlap*), void* overlap_context,
-             hipEvent_t routes_ready, hipStream_t stream, uint32_t route_width);
+             hipEvent_t routes_ready, hipStream_t stream, uint32_t route_width,
+             const LandingRoutes* landing);
 bool prefetch(Store::Impl* store, uint32_t layer, const int32_t* experts,
-              uint32_t count, bool wide);
+              uint32_t count, bool wide, bool decode = false);
 std::array<uint32_t, kMaxPieces> piece_order(const Store::Impl* store,
                                              uint32_t layer);
 void append_projection(const Store::Impl* store, uint32_t layer, uint32_t p,
@@ -1445,6 +1456,30 @@ void append_projection(const Store::Impl* store, uint32_t layer, uint32_t p,
                        uint64_t unit);
 
 }  // namespace
+
+/* Policy::decode_prefetch_tasks, or the 512 KiB reads the drives finish in
+ * Policy::decode_prefetch_queue_us at the seed's rate: on UD-Q4_K_XL, 24
+ * reads in flight left one drive's demand reads 20% slower per byte and
+ * the decoder 2% slower, where 8-16 made it 4-6% faster; two drives kept 24
+ * (1.5 ms at 8.2 GB/s). */
+static void set_decode_tasks(Store::Impl* store) {
+  const Policy& policy = store->policy;
+  uint32_t tasks = policy.decode_prefetch_tasks;
+  const Stats& s = store->stats;
+  if (!tasks && s.seed_read_ns && s.seed_read_bytes >= kGiB) {
+    const double rate = s.seed_read_bytes * 1e9 / s.seed_read_ns;
+    tasks = static_cast<uint32_t>(
+        std::max(1.0, std::round(rate * policy.decode_prefetch_queue_us * 1e-6 /
+                                 kBurstReadBytes)));
+    gufo::server::Logger::LogFormatted(
+        gufo::server::LogLevel::kInfo, policy.log_tag.c_str(),
+        "decode prefetch: %u reads in flight (%.2f GB/s, %u us)", tasks,
+        rate / 1e9, policy.decode_prefetch_queue_us);
+  }
+  if (!policy.decode_prefetch_experts)
+    tasks = 0;
+  store->decode_tasks.store(tasks, std::memory_order_relaxed);
+}
 
 /* Fills the room the grant leaves with Policy::ranking first, then every
  * expert it leaves out, interleaved across layers, as far as the cache's
@@ -1561,6 +1596,7 @@ static bool seed_cache(Store::Impl* store) {
     const double read_s = std::chrono::duration<double>(t_read - t_map).count();
     store->stats.seed_read_bytes += bytes;
     store->stats.seed_read_ns += static_cast<uint64_t>(read_s * 1e9);
+    set_decode_tasks(store);
     gufo::server::Logger::LogFormatted(
         gufo::server::LogLevel::kInfo, store->policy.log_tag.c_str(),
         "expert seed (%s): cached %u of %zu experts (%zu ranked) from %.2f GiB "
@@ -1626,7 +1662,7 @@ void append_projection(const Store::Impl* store, uint32_t layer, uint32_t p,
                        uint32_t e, uint8_t* dst, std::vector<ReadTask>& tasks,
                        uint64_t unit) {
   const Source& src = store->source[layer][p];
-  const uint64_t offset = src.offset + (uint64_t)e * src.bytes;
+  const uint64_t offset = src.at(e);
   const TailSource& t = store->tail[layer][p];
   if (!platform::FileValid(store->tail_file) || !t.stride) {
     append_reads(src.file, src.direct, offset, src.bytes, dst, tasks, unit);
@@ -1640,8 +1676,9 @@ void append_projection(const Store::Impl* store, uint32_t layer, uint32_t p,
 
 /* Demand read tasks. Experts with a stage row (`row_of`, assigned in
  * ascending expert order at the layer's own row size, so neighbours in the
- * file are neighbours in the stage) merge into runs, read in task_bytes tasks
- * per piece, ordered by file and offset for sequential access. An expert
+ * file are neighbours in the stage) merge into runs where a piece's experts
+ * lie back to back, read in task_bytes tasks per piece, ordered by file and
+ * offset for sequential access. An expert
  * with a base instead is read into it, its pieces one after another as in a
  * cache slot. */
 std::vector<ReadTask> build_read_tasks(const Store::Impl* store, uint32_t layer,
@@ -1673,14 +1710,13 @@ std::vector<ReadTask> build_read_tasks(const Store::Impl* store, uint32_t layer,
       const uint32_t first = e++;
       uint8_t* dst =
           store->stage[0][p] + (uint64_t)row_of[first] * src[p].bytes;
-      if (platform::FileValid(store->tail_file)) {
+      if (platform::FileValid(store->tail_file) || !src[p].contiguous()) {
         append_projection(store, layer, p, first, dst, tasks, unit);
         continue;
       }
       while (e < n_expert && row_of[e] != kNoSlot)
         ++e;
-      append_reads(src[p].file, src[p].direct,
-                   src[p].offset + (uint64_t)first * src[p].bytes,
+      append_reads(src[p].file, src[p].direct, src[p].at(first),
                    (e - first) * src[p].bytes, dst, tasks, unit);
     }
     for (uint32_t e = 0; e < n_expert; ++e)
@@ -1731,14 +1767,15 @@ bool ensure_stage_pairs(Store::Impl* store, uint64_t* stage_bytes = nullptr) {
 /* Prefetch tasks of one expert into a compact stage row: a chunked range
  * per piece, in the file/offset-sorted piece order. */
 void append_expert_tasks(const Store::Impl* store, uint32_t layer, uint32_t row,
-                         uint32_t e, std::vector<ReadTask>& tasks) {
+                         uint32_t e, std::vector<ReadTask>& tasks,
+                         uint64_t unit = kReadBytes) {
   const std::array<uint32_t, kMaxPieces> order = piece_order(store, layer);
   for (uint32_t i = 0; i < store->n_pieces; ++i) {
     const uint32_t p = order[i];
     append_projection(
         store, layer, p, e,
         store->stage[1][p] + (uint64_t)row * store->stage_stride[p], tasks,
-        kReadBytes);
+        unit);
   }
 }
 
@@ -1794,6 +1831,40 @@ std::shared_ptr<PrefetchJob> build_prefetch_job(
     task.job_bytes = &job->bytes;
     task.job_failed = &job->failed;
   }
+  return job;
+}
+
+/* A decode batch's prediction: `ranked` experts, most wanted first, whose
+ * reads start in that order. Small tasks let a prepare cancel most of a
+ * wrong one. */
+std::shared_ptr<PrefetchJob> build_coordinated_job(
+    const Store::Impl* store, uint64_t window,
+    const std::vector<uint32_t>& ranked) {
+  if (!store->stage_pairs || ranked.empty())
+    return nullptr;
+  auto job = std::make_shared<PrefetchJob>();
+  job->layer = window_layer(window);
+  job->window = window;
+  job->coordinated = true;
+  job->limit = store->decode_tasks.load(std::memory_order_relaxed);
+  job->task_begin.assign(store->n_expert, 0);
+  job->task_count.assign(store->n_expert, 0);
+  job->row_of.assign(store->n_expert, 0);
+  const uint32_t half = store->policy.prefetch_stage_rows / 2;
+  const uint32_t base = window_half(window) * half;
+  for (uint32_t e : ranked) {
+    if (job->experts.size() == half)
+      break;
+    job->row_of[e] = base + static_cast<uint32_t>(job->experts.size());
+    job->task_begin[e] = static_cast<uint32_t>(job->tasks.size());
+    append_expert_tasks(store, job->layer, job->row_of[e], e, job->tasks,
+                        kBurstReadBytes);
+    job->task_count[e] =
+        static_cast<uint32_t>(job->tasks.size()) - job->task_begin[e];
+    job->expert_of.resize(job->tasks.size(), e);
+    job->experts.push_back(e);
+  }
+  job->landed.assign(job->tasks.size(), 0);
   return job;
 }
 
@@ -1859,7 +1930,7 @@ void PredictWork(Store::Impl* store) {
     }
     if (hipEventSynchronize(prediction.event) == hipSuccess)
       (void)prefetch(store, prediction.layer, prediction.ids, prediction.count,
-                     prediction.wide);
+                     prediction.wide, prediction.decode);
     {
       std::lock_guard lock(store->pred_mutex);
       store->pred_active = false;
@@ -1929,11 +2000,28 @@ void trace_snapshot(Store::Impl* store) {
     }
 }
 
+/* Spins until the routes are whole. False when the stream ran dry or failed
+ * without them. */
+bool await_landing(const LandingRoutes& landing) {
+  const std::atomic_ref<uint32_t> count(*landing.count);
+  const auto whole = [&] {
+    return static_cast<int32_t>(count.load(std::memory_order_acquire) -
+                                landing.whole) >= 0;
+  };
+  /* The stream is asked now and then only: a query may lock it. */
+  constexpr uint32_t kLooks = 1u << 20;
+  for (uint32_t looks = 1; !whole(); ++looks)
+    if (looks % kLooks == 0 &&
+        hipStreamQuery(landing.stream) != hipErrorNotReady)
+      return whole();
+  return true;
+}
+
 bool prepare(Store::Impl* store, uint32_t layer, const int32_t* routes,
              uint32_t n_tokens, const void** tables,
              bool (*overlap)(void*, const Overlap*), void* overlap_context,
-             hipEvent_t routes_ready, hipStream_t stream,
-             uint32_t route_width) {
+             hipEvent_t routes_ready, hipStream_t stream, uint32_t route_width,
+             const LandingRoutes* landing) {
   const uint32_t n_expert = store->n_expert;
   const uint32_t n_pieces = store->n_pieces;
   const uint32_t top_k = store->top_k;
@@ -1963,7 +2051,12 @@ bool prepare(Store::Impl* store, uint32_t layer, const int32_t* routes,
   }
   const size_t n_read = static_cast<size_t>(n_tokens) * width;
   std::vector<int32_t> ids(n_read);
-  if (routes_ready) {
+  std::optional<distributed::GpuWait> wait(std::in_place, policy.communicator);
+  if (landing) {
+    if (!await_landing(*landing))
+      return false;
+    std::copy_n(routes, n_read, ids.begin());
+  } else if (routes_ready) {
     if (!store->routes_stream &&
         hipStreamCreateWithFlags(&store->routes_stream, hipStreamNonBlocking) !=
             hipSuccess)
@@ -2019,6 +2112,7 @@ bool prepare(Store::Impl* store, uint32_t layer, const int32_t* routes,
                        hipMemcpyDeviceToHost) != hipSuccess) {
     return false;
   }
+  wait.reset();  // the reads that follow are not the GPU's work
   store->stats.route_wait_ns +=
       std::chrono::duration_cast<std::chrono::nanoseconds>(
           std::chrono::steady_clock::now() - start)
@@ -2128,10 +2222,11 @@ bool prepare(Store::Impl* store, uint32_t layer, const int32_t* routes,
   uint64_t dropped = 0;
   uint64_t trace_demand = 0, trace_adopted = 0, trace_read_wait = 0;
   store->class_bound = n_tokens <= policy.recent_rows;
-  const bool phase = misses || !store->readers->Idle();
+  const bool phase = misses || !store->readers->DropCoordinated(next_window);
   if (phase)
-    adopted = store->readers->Resolve(
-        window, next_window, n_tokens >= policy.sweep_tokens, &dropped);
+    adopted = store->readers->Resolve(window, next_window,
+                                      n_tokens >= policy.sweep_tokens, missing,
+                                      &dropped);
   store->stats.bytes_read += dropped;
   store->stats.prefetch_dropped_bytes += dropped;
   /* The slots lent to the previous call are free of readers now: every
@@ -2307,12 +2402,18 @@ bool prepare(Store::Impl* store, uint32_t layer, const int32_t* routes,
         if (!missing[e])
           continue;
         const uint32_t end = adopted->task_begin[e] + adopted->task_count[e];
-        for (uint32_t i = std::max(adopted->task_begin[e], taken); i < end; ++i)
+        for (uint32_t i = std::max(adopted->task_begin[e], taken); i < end;
+             ++i) {
           tasks.push_back(adopted->tasks[i]);
+          // The other jobs' tasks count themselves (ReadTask::job_bytes).
+          if (adopted->coordinated)
+            demand_bytes += adopted->tasks[i].bytes;
+        }
       }
     }
     if (!store->readers->RunPhase(next_window, tasks, overlap, overlap_context,
-                                  info)) {
+                                  info) ||
+        (adopted && adopted->coordinated && adopted->failed.load())) {
       gufo::server::Logger::LogFormatted(
           gufo::server::LogLevel::kError, tag,
           "failed to stage experts or run overlapped work");
@@ -2419,7 +2520,7 @@ bool prepare(Store::Impl* store, uint32_t layer, const int32_t* routes,
 }
 
 bool prefetch(Store::Impl* store, uint32_t layer, const int32_t* experts,
-              uint32_t count, bool wide) {
+              uint32_t count, bool wide, bool decode) {
   if (layer >= store->n_layer || !experts || !count)
     return false;
   // Only the layer the next prepare handles is accepted: an overtaken
@@ -2429,6 +2530,25 @@ bool prefetch(Store::Impl* store, uint32_t layer, const int32_t* experts,
   const uint64_t window = store->pf_window.load(std::memory_order_acquire);
   if (layer != window_layer(window))
     return false;
+  if (decode) {
+    // Best rank first: rows hold their experts in rank order.
+    std::vector<uint32_t> ranked;
+    const uint32_t k = store->top_k;
+    for (uint32_t rank = 0; rank < k; ++rank)
+      for (uint32_t i = rank; i < count; i += k) {
+        if (ranked.size() >= store->policy.decode_prefetch_experts)
+          break;
+        const int32_t e = experts[i];
+        if (e >= 0 && e < static_cast<int32_t>(store->n_expert) &&
+            store->entry(layer, e).slot == kNoSlot &&
+            std::find(ranked.begin(), ranked.end(), e) == ranked.end())
+          ranked.push_back(static_cast<uint32_t>(e));
+      }
+    if (ranked.empty() || !ensure_stage_pairs(store))
+      return false;
+    return store->readers->SubmitPrefetch(
+        build_coordinated_job(store, window, ranked), store->pf_window);
+  }
   // Predicted routes per uncached expert.
   std::vector<uint32_t> want(store->n_expert, 0);
   for (uint32_t i = 0; i < count; ++i) {
@@ -2452,9 +2572,21 @@ bool prefetch(Store::Impl* store, uint32_t layer, const int32_t* experts,
 bool Store::Prepare(uint32_t layer, const int32_t* routes, uint32_t n_tokens,
                     const void** tables, bool (*overlap)(void*, const Overlap*),
                     void* overlap_context, hipEvent_t routes_ready,
-                    hipStream_t stream, uint32_t route_width) {
+                    hipStream_t stream, uint32_t route_width,
+                    const LandingRoutes* landing) {
   return prepare(impl_.get(), layer, routes, n_tokens, tables, overlap,
-                 overlap_context, routes_ready, stream, route_width);
+                 overlap_context, routes_ready, stream, route_width, landing);
+}
+
+const void* const* Store::LastTable(uint32_t layer, uint32_t piece) const {
+  const Impl& store = *impl_;
+  if (layer >= store.n_layer || piece >= store.n_pieces)
+    return nullptr;
+  const uint64_t at = uint64_t{layer} * store.table_stride;
+  // The mirror is null until the table is uploaded (shrink_to, abandon).
+  return store.table_host[piece][at]
+             ? reinterpret_cast<const void* const*>(store.table[piece] + at)
+             : nullptr;
 }
 
 bool Store::Prefetch(uint32_t layer, const int32_t* experts, uint32_t count,
@@ -2462,10 +2594,20 @@ bool Store::Prefetch(uint32_t layer, const int32_t* experts, uint32_t count,
   return prefetch(impl_.get(), layer, experts, count, wide);
 }
 
+double Store::ReadBytesPerSecond() const {
+  const Stats& s = impl_->stats;
+  return s.seed_read_ns ? s.seed_read_bytes * 1e9 / s.seed_read_ns : 0.0;
+}
+
+uint32_t Store::DecodePrefetchTasks() const {
+  return impl_->decode_tasks.load(std::memory_order_relaxed);
+}
+
 bool Store::Predict(uint32_t layer, hipEvent_t done, const int32_t* ids,
-                    uint32_t count, bool wide) {
+                    uint32_t count, bool wide, bool decode) {
   Impl* store = impl_.get();
-  if (!done || !ids || !count || layer >= store->n_layer)
+  if (!done || !ids || !count || layer >= store->n_layer ||
+      (decode && !DecodePrefetchTasks()))
     return false;
   std::lock_guard lock(store->pred_mutex);
   if (store->pred_stopping || store->pred_queue.size() >= 4)
@@ -2473,7 +2615,7 @@ bool Store::Predict(uint32_t layer, hipEvent_t done, const int32_t* ids,
   for (const Prediction& pending : store->pred_queue)
     if (pending.layer == layer)
       return false;
-  store->pred_queue.push_back({done, layer, ids, count, wide});
+  store->pred_queue.push_back({done, layer, ids, count, wide, decode});
   store->pred_cv.notify_one();
   return true;
 }
@@ -2561,12 +2703,29 @@ uint64_t Store::ReleasedBytes() const {
   return impl_->released;
 }
 
+uint64_t Store::CacheBytes() const {
+  return impl_->stats.cache_bytes;
+}
+
 uint64_t Store::FloorBytes() const {
   return impl_->live_floor();
 }
 
 bool Store::InDeviceMemory() const {
   return impl_->dedicated_heap;
+}
+
+uint64_t StageBytes(const Layout& layout, const Policy& policy) {
+  const uint64_t rows = std::min(layout.experts, policy.demand_stage_rows) +
+                        policy.prefetch_stage_rows;
+  uint64_t total = 0;
+  for (uint32_t p = 0; p < layout.pieces; ++p) {
+    uint64_t largest = 0;
+    for (const std::vector<Piece>& layer : layout.layers)
+      largest = std::max(largest, layer[p].bytes);
+    total += largest * rows + 2 * layout.read_margin_bytes;
+  }
+  return total;
 }
 
 uint64_t Store::PendingStageBytes() const {
@@ -2591,8 +2750,17 @@ std::optional<uint64_t> SmallHeapFreeBytes() {
   return heap_free;
 }
 
-uint64_t Store::AvailableBytes() const {
-  return impl_->dedicated_heap ? impl_->available_memory() : AvailableMemory();
+uint64_t Store::AvailableBytes(uint64_t pinned_bytes) const {
+  if (impl_->dedicated_heap)
+    return impl_->available_memory();
+  const uint64_t host = AvailableMemory();
+  if (platform::DevicePagesUseHostMemory())
+    return host;
+  const auto local = gufo::hip::QueryDeviceLocalBudget();
+  return local ? gufo::hip::SharedFreeBytes(
+                     *local, impl_->stats.cache_bytes + pinned_bytes, host,
+                     gufo::hip::kAdmissionHostMarginBytes)
+               : host;
 }
 
 bool Store::PrefetchIdle() const {

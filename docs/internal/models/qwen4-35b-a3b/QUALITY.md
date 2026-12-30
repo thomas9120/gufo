@@ -1,5 +1,31 @@
 # Qwen4 35B-A3B quality
 
+## UD-Q8_K_XL at the stored precision, December 28, 2026
+
+Revision `b068eecc` stores the HC mixers and the head as BF16. Against
+llama.cpp on the CPU with the same file, 10,230 positions in 2,048-token
+windows:
+
+| Gufo | Mean KL | Same top |
+| --- | ---: | ---: |
+| `b068eecc`, mixers and head as stored | 0.01031 | 95.91 % |
+| `b068eecc`, all of them re-encoded as Q8_0 | 0.01279 | 95.52 % |
+| `400b9113` | 0.01258 | 95.48 % |
+
+The new file as stored is 0.00227 closer than the old one (95 % interval
+0.00163 to 0.00295).
+
+UD-Q4_K_XL `b068eecc` against `400b9113`: mean KL 0.0024 lower in the same
+windows, but NLL over a 22,000-token text 0.0095 higher (0.0014 to 0.0177). Both
+come from the file: this revision's engine gives the previous engine's top-20
+lists bit for bit on 96 prompts.
+
+## Vision, December 26, 2026
+
+The [shared encoder](../qwen3.8-27b/QUALITY.md#vision) is within 0.4% of the
+official FP32 operators on 26 images from 256x256 to 4096x4096, against 2.6 to
+8.4% before. Its page has the answer scores of UD-Q4_K_XL and UD-Q8_K_XL.
+
 ## Screened output head and draft lengths, December 22, 2026
 
 The checks of [Flash-Next](../qwen3.8-flash-next/QUALITY.md#screened-output-head-and-draft-lengths-december-22-2026)

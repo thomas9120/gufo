@@ -270,8 +270,10 @@ dependencies = [
 name = "gufo-png"
 version = "0.0.0"
 dependencies = [
+ "flate2",
  "gufo-ffi",
  "png",
+ "simd-adler32",
 ]
 
 [[package]]
@@ -302,7 +304,6 @@ version = "0.0.0"
 name = "gufo-speech-request"
 version = "0.0.0"
 dependencies = [
- "gufo-ffi",
  "gufo-json",
 ]
 

@@ -190,20 +190,24 @@ fn a_server_loads_between_its_checks_and_its_defaults() {
 }
 
 #[test]
-fn a_failed_load_says_why_or_leaves_it_to_the_host() {
+fn a_failed_load_says_why() {
     let refused = || Some(OpenFailure::Refused(b"no memory".to_vec()));
     let (result, log) = run(&Server { open: refused(), ..Server::default() }, &options());
     assert_eq!(result, Err(Exit::FAILED));
     assert_eq!(log[log.len() - 2..], ["no 503", "Error loading model '/m': no memory"]);
 
-    let threw = Some(OpenFailure::Threw(b"bad_alloc".to_vec()));
-    let (result, log) = run(&Server { open: threw, ..Server::default() }, &options());
-    assert_eq!((result, log.last().map(String::as_str)), (Err(Exit::RETHROW), Some("no 503")));
+    // A load that threw is reported the same way.
+    let threw = || Some(OpenFailure::Threw(b"no host memory".to_vec()));
+    let (result, log) = run(&Server { open: threw(), ..Server::default() }, &options());
+    assert_eq!(result, Err(Exit::FAILED));
+    assert_eq!(log[log.len() - 2..], ["no 503", "Error loading model '/m': no host memory"]);
 
     // The peer of a rank that cannot load must not wait for it.
     let paired = Options { tp: pair(0), ..options() };
-    let (_, log) = run(&Server { open: refused(), ..Server::default() }, &paired);
-    assert_eq!(log[log.len() - 2..], ["Error loading model '/m': no memory", "end the rank"]);
+    for open in [refused(), threw()] {
+        let (_, log) = run(&Server { open, ..Server::default() }, &paired);
+        assert_eq!(log.last().map(String::as_str), Some("end the rank"));
+    }
 }
 
 #[test]
@@ -235,12 +239,12 @@ fn a_rank_pairs_before_it_loads() {
 #[test]
 fn a_build_without_pairs_leaves_the_address_unread() {
     let tp = TpOptions { supported: false, bind: b"no port", ..pair(0) };
-    assert_eq!(tp.check(false, b"", 29600), Ok(()));
+    assert_eq!(tp.check(b"", 29600), Ok(()));
 }
 
 #[test]
 fn a_pair_keeps_its_ports_from_the_http_server() {
-    let check = |tp: &TpOptions<'_>, host: &[u8], port| tp.check(false, host, port);
+    let check = |tp: &TpOptions<'_>, host: &[u8], port| tp.check(host, port);
     for host in [&b"a"[..], b"", b"*", b"::", b"0.0.0.0"] {
         for port in 29600..=29602 {
             assert!(check(&pair(0), host, port).is_err_and(|error| error.contains("pair's ports")));

@@ -43,14 +43,14 @@ second that does the job differently.
 | Companion | Reranking | Qwen3-Reranker 0.6B | Any class but Frontier |
 | Companion | Speech to text | Qwen3-ASR 1.7B | Any class but Frontier |
 | Companion | Text to speech | Qwen3-TTS 1.7B | Any class but Frontier |
-| Companion | Decision | Work in progress; see [extensions](../extensions.md) | Any class but Frontier |
+| Companion | Decision | Clef-2; see also [extensions](../extensions.md) | Medium models |
 | Studio | Image | Qwen-Image-2.1 and its Turbo variant | Usually runs on its own |
 | Studio | Video | MiniMax H3 | Usually runs on its own |
 | Studio | Music | YuE2 3B | Usually runs on its own |
 | Studio | 3D | Work in progress | Usually runs on its own |
 
-A **companion** is a model of a few GiB that adds search, voice or decisions to
-a text model; a **decision** model answers typed questions about text and media
+A **companion** adds search, voice or decisions to a text model. Most take a few
+GiB; Clef-2 takes 23 GiB or more, so check the [memory](#memory) of both. A **decision** model answers typed questions about text and media
 with calibrated values. A **studio** model generates images, video, music or 3D objects in
 long jobs.
 
@@ -75,15 +75,16 @@ each model page recommends. A machine needs this much free memory per model.
 | Model | Class | Peak memory | Measured with |
 | --- | --- | ---: | --- |
 | DeepSeek V4.1 Flash | Frontier | 123 GiB | `UD-IQ2_XXS`, experts streamed, 256K context |
-| Qwen3.8 Flash-Next | Large MoE | 86-91 GiB | Q4, 128K context |
-| NemoChonk Nano 95B-A7B | Large MoE | 60-70 GiB | Q4, 128K context |
-| Qwen3.8 27B | Medium dense | 36-39 GiB | Q4, 256K context; Q8 53-63 GiB |
-| Qwen4 35B-A3B | Medium MoE | 35-39 GiB | Q4, 128K context; Q8 51-56 GiB |
-| Inkling 2 Mini | Medium MoE | 32-34 GiB | Q4, 128K context |
-| EmbeddingGemma 2 | Companion | 1.1 GiB | One text request |
+| Qwen3.8 Flash-Next | Large MoE | 88-94 GiB | Q4, 128K context |
+| NemoChonk Nano 95B-A7B | Large MoE | 58-68 GiB | Q4, 128K context |
+| Qwen3.8 27B | Medium dense | 32-35 GiB | Q4, 256K context; Q8 53-63 GiB |
+| Qwen4 35B-A3B | Medium MoE | 36-40 GiB | Q4, 128K context; Q8 51-56 GiB |
+| Inkling 2 Mini | Medium MoE | 28-30 GiB | Q4, 128K context |
+| EmbeddingGemma 2 | Companion | 0.9 GiB | One text request |
 | Qwen3-Reranker 0.6B | Companion | 3.0 GiB | 40 documents |
 | Qwen3-ASR 1.7B | Companion | 7.1 GiB | 1,024-token context, one clip, on Windows |
 | Qwen3-TTS 1.7B | Companion | 7.9 GiB | 4,096-token context, one request with a cloned voice, on Windows |
+| Clef-2 | Companion | 23-25 GiB | Q4, 16K context, one text or image request; Q8 38-40 GiB |
 | Qwen-Image-2.1-Turbo | Studio | 32 GiB | One 1024x1024 image |
 | MiniMax H3 | Studio | 45-51 GiB | One video job, `fast` to `exact-1344x768` |
 | YuE2 3B | Studio | about 10 GiB | Estimate: 7.3 GiB of files plus decoding copies |
@@ -103,11 +104,12 @@ On Gorgon Halo, DeepSeek V4.1 Flash `UD-Q2_K_XL` peaks at 156 GiB. The
 | Qwen3.8 27B | Medium dense | Q4/Q8 GGUF; text/images | [Usage and modes](qwen3.8-27b.md) |
 | Inkling 2 Mini | Medium MoE | Unsloth UD-Q4_K_XL GGUF; text/images | [Usage](inkling-2-mini.md) |
 | Qwen4 35B-A3B | Medium MoE | Sharded Q4/Q8 GGUF; text/images | [Usage](qwen4-35b-a3b.md) |
+| Clef-2 | Companion | Q4_K_M or Q8_0 GGUF; state, images and typed questions to calibrated answers | [Usage](clef-2.md) |
 | EmbeddingGemma 2 | Companion | BF16 safetensors; text, images, audio and video to embeddings | [Usage](embeddinggemma-2.md) |
 | Qwen3-ASR 1.7B | Companion | BF16 safetensors; audio to text | [Usage](qwen3-asr.md) |
 | Qwen3-Reranker 0.6B | Companion | BF16 safetensors; query and text documents to relevance scores | [Usage](qwen3-reranker-0.6b.md) |
 | Qwen3-TTS 12Hz 1.7B | Companion | BF16 safetensors; text/reference audio to speech | [Voice modes](qwen3-tts.md) |
-| MiniMax H3 FL2VA | Studio | Pinned safetensors; text to audiovisual output | [Presets and usage](minimax-h3.md) |
+| MiniMax H3 | Studio | Pinned safetensors; text, keyframes or references to audiovisual output | [Presets and usage](minimax-h3.md) |
 | Qwen-Image-2.1 | Studio | BF16 safetensors; generation and image editing | [Usage](qwen-image-2.1.md) |
 | YuE2 3B | Studio | BF16 safetensors and an FP32 Oobleck decoder; style and lyrics to a 48 kHz stereo song with an ABC score | [Usage](yue2.md) |
 | Loom packages | Other | loom-fun packages: GGUF models on AMD Loom kernels | [Usage](loom.md) |
@@ -159,9 +161,10 @@ path to `--model`. `--json` reports `extensionStatus` and `downloadable`.
 Commands given an installed model's ID also load its installed draft model and
 image projector where they have an option for them, and print each one: the
 draft model turns on [speculative decoding](../speculative.md#run-it), the
-projector accepts images. An option you give wins, `--speculative off` leaves
-out the draft model and `--mmproj=` the projector, except for Qwen models, which
-load the projector they find beside the weights.
+projector accepts images. An option you give wins, and `--speculative off`
+leaves out the draft model. To leave out the projector, give `--model` the path
+of the weights instead of the ID; Qwen models still load the projector they find
+beside the weights.
 `gufo model install ID --component ROLE` adds an optional component. A path to
 `--model` still works for weights you download yourself, and adds no option.
 

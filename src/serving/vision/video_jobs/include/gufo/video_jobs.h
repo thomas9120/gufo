@@ -39,6 +39,9 @@ typedef struct GufoVideoJobGeneration {
   GufoVideoJobsBytes frames_directory;
   GufoVideoJobsBytes first_frame_path;
   GufoVideoJobsBytes last_frame_path;
+  /* The request's references, in its order. */
+  const GufoVideoJobsBytes* reference_paths;
+  size_t reference_count;
   /* Reports the progress of `phase`, and whether the job was cancelled;
    * call them with `job`, on any thread, while `generate` runs. */
   void (*progress)(const void* job, const uint8_t* phase, size_t phase_len,
@@ -67,6 +70,9 @@ typedef struct GufoVideoProvider {
    * cannot be read, or -1 after passing a message to `error`. */
   int (*read_image_url)(GufoVideoJobsBytes url, GufoVideoJobsBytesFn bytes,
                         GufoVideoJobsBytesFn error, void* out);
+  /* The same for a data URL of an image, a video or an audio file. */
+  int (*read_reference_url)(GufoVideoJobsBytes url, GufoVideoJobsBytesFn bytes,
+                            GufoVideoJobsBytesFn error, void* out);
   bool (*is_image)(GufoVideoJobsBytes bytes);
   /* What the model needs to run a job; the service owns it and releases it.
    * NULL after passing a message to `error`. */
@@ -91,6 +97,14 @@ typedef struct GufoVideoJobsHost {
   /* Writes the job's parameters report (parameters.json). */
   bool (*parameters_json)(void* context, void* payload,
                           GufoVideoJobsBytesFn write, void* write_ctx);
+  /* Whether the model can follow the job's references: 1, or 0 after passing
+   * the reason to refuse the job to `message`; -1 when the call failed. A job
+   * that names no length has `seconds`, NULL otherwise: it takes the length of
+   * the references' sound, whose frames the payload then has. */
+  int (*check_references)(void* context, void* payload,
+                          const GufoVideoJobsBytes* paths, size_t count,
+                          GufoVideoJobsBytesFn seconds, void* seconds_ctx,
+                          GufoVideoJobsBytesFn message, void* message_ctx);
   /* Generates the job's output; on success writes its telemetry JSON
    * through `telemetry` (a job whose telemetry does not arrive fails as if
    * it could not be stored), on failure an error through `set_error`. The
@@ -99,6 +113,8 @@ typedef struct GufoVideoJobsHost {
                    const GufoVideoJobGeneration* generation,
                    GufoVideoJobsBytesFn telemetry, void* telemetry_ctx,
                    GufoVideoJobsBytesFn set_error, void* error_ctx);
+  /* Whether a failed job left the device unusable; from any thread. */
+  bool (*device_lost)(void* context);
   /* Wipes the job's prompt and frees it. */
   void (*release)(void* context, void* payload);
   /* `memory`: append the process memory status. */
@@ -126,6 +142,8 @@ typedef struct GufoVideoJobsOptions {
   /* Names a request may use beside those of the model. */
   const GufoServeBytes* aliases;
   size_t aliases_len;
+  /* Whether the model runs with LoRAs, which the Turbo presets need. */
+  bool loras;
 } GufoVideoJobsOptions;
 
 /* Writes the queued and running job counts (running is 0 or 1), read

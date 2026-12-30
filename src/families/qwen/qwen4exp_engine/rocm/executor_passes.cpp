@@ -22,6 +22,7 @@ bool Executor::Run(Session& session, std::uint64_t key, bool graph,
     } join{this};
     return pass();
   };
+  const std::uint32_t read_ahead = std::exchange(read_step_, 0);
   // A batch shape runs eagerly once before it is captured: the first pass
   // grows the GEMM tier's arena, which capture forbids.
   if (graph && session.warmed_.contains(key)) {
@@ -45,6 +46,7 @@ bool Executor::Run(Session& session, std::uint64_t key, bool graph,
         dispatch = before;
         enqueued = true;
       }
+      const bool planned = read_ahead != 0 && ReserveStepPlan(key);
       hipGraph_t captured = nullptr;
       // Frozen peer sessions can copy snapshots on independent nonblocking
       // streams while the scheduler records this session's decode graph.
@@ -65,6 +67,7 @@ bool Executor::Run(Session& session, std::uint64_t key, bool graph,
         bool active{true};
         ~CaptureScope() {
           executor->capturing_ = false;
+          executor->step_reader_.End();
           if (active) {
             hipGraph_t abandoned = nullptr;
             (void)hipStreamEndCapture(origin, &abandoned);
@@ -74,12 +77,14 @@ bool Executor::Run(Session& session, std::uint64_t key, bool graph,
         }
       } capture_scope{this, stream_};
       capturing_ = true;
+      const bool reading = planned && BeginStepReader(key, read_ahead);
       const bool ok = body();
       capturing_ = false;
       const auto capture_status =
           hipStreamEndCapture(capture_scope.origin, &captured);
       capture_scope.active = false;
-      if (!Check(capture_status, "graph capture end", error_msg) || !ok) {
+      if (!Check(capture_status, "graph capture end", error_msg) || !ok ||
+          (reading && !EndStepReader(key, error_msg))) {
         if (captured != nullptr) {
           (void)hipGraphDestroy(captured);
         }
@@ -121,11 +126,12 @@ struct Executor::PinnedInputGuard {
     if (!completed) {
       if (executor->ple_pending_)
         (void)executor->WaitPle(nullptr);
-      (void)hipStreamSynchronize(stream);
+      (void)executor->Synchronize(stream);
       // The next forward must not reuse this pass's deferred scratch.
       executor->defer_residual_ = false;
       executor->res_deferred_ = false;
       executor->moe_pending_ = false;
+      executor->moe_pending_f32_ = false;
       executor->DropReadyQ8();
     }
   }
@@ -136,7 +142,8 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
                        std::string* error_msg,
                        std::span<PrefillCheckpoint* const> checkpoints,
                        std::span<const std::int32_t> next,
-                       const ScreenPlan* plan_rows) const {
+                       const ScreenPlan* plan_rows,
+                       const HiddenSink* hidden) const {
   // s_.logits holds this pass's rows from here on (ScreenedPass).
   screened_rows_ = 0;
   session.screen_pass_ = 0;
@@ -156,6 +163,7 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
   const bool speculative =
       mode == ForwardMode::kVerify || mode == ForwardMode::kVerifyShared;
   PrefillPhase phase(mode == ForwardMode::kPrefill);
+  hidden_pass_ = hidden != nullptr;
   selected_logits_ = nullptr;
   wide_rows_ = 0;
   DropReadyQ8();
@@ -223,6 +231,12 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
       return false;
     }
   }
+  if (hidden != nullptr &&
+      (mode != ForwardMode::kPrefill || lead != 0 || n_logits != 0 ||
+       !checkpoints.empty() || session.mtp_enabled_)) {
+    AssignError(error_msg, "this pass cannot return its hidden rows");
+    return false;
+  }
   const std::uint32_t start_pos = session.position_;
   if (!session.CheckCancellation(error_msg))
     return false;
@@ -235,8 +249,8 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
   if (speculative && !EnsureRollback(session, n - 1, error_msg))
     return false;
   PinnedInputGuard pinned_inputs{this, stream_};
-  // Start the disk rows before protecting checkpoint rows, which can commit
-  // device pages: layer 0 alone cannot hide the whole read.
+  // Start a prompt's disk rows before protecting checkpoint rows, which can
+  // commit device pages: layer 0 alone cannot hide the whole read.
   if (session.continuation_hooks_) {
     const auto end =
         session.position_ + static_cast<std::uint32_t>(tokens.size());
@@ -245,12 +259,17 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
         c.compress_ratio > 0 ? end / c.compress_ratio : session.blocks_);
   }
   const auto ngram = session.ngram_;
+  // The layers before PLE do not read the rows. A short verification queues
+  // them first: the GPU would otherwise wait for the host's row lookup, and
+  // its few reads finish beside those layers. Plain one-token passes gain
+  // nothing from that order.
+  const bool late_rows = speculative && n <= kVecBatch && c.ple_layer > 0;
   if (c.ple_layer >= 0) {
     if (ngram_ == nullptr) {
       AssignError(error_msg, "n-gram table is not open");
       return false;
     }
-    if (!PleFetch(session, tokens, speculative, error_msg)) {
+    if (!late_rows && !PleFetch(session, tokens, speculative, error_msg)) {
       return false;
     }
   }
@@ -386,10 +405,22 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
   // The trunk layers apply the plan's updates. LoraAt skips the draft block
   // (Layer::kMtp), so MTP's catch-up at the end of this pass takes none.
   const PassLora pass_lora{*this, plan, true};
+  const bool reads_step = graph && reads_steps_ && plan == nullptr &&
+                          default_stages_ && n <= kVecBatch;
+  // The reader of a single row hands over often enough to get a stream of its
+  // own in so short a graph (kStepReaderHandovers).
+  bool ple_started = false;
   if (first_layer > 0) {
     const auto prefix = [&] {
-      return ForwardBody(session, n, 0, false, speculative, sparse, start_pos,
-                         graph_pool_grid, 0, first_layer, error_msg);
+      if (!ForwardBody(session, n, 0, false, speculative, sparse, start_pos,
+                       graph_pool_grid, 0, first_layer, error_msg))
+        return false;
+      if (step_reader_.active()) {
+        const auto [key_rows, bytes] = executor_detail::DecodeWeights(
+            model_->layers()[first_layer].ple_key, n);
+        step_reader_.Reads(key_rows, std::min(bytes, kPlePrefetchBytes));
+      }
+      return true;
     };
     // A single layer before PLE is cheaper to enqueue directly on Halo.
     // Keep the split and pool grid: the long suffix still replays and
@@ -397,6 +428,11 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
     const bool direct_prefix = halo_mtp_ && default_stages_ && !plan &&
                                session.mtp_enabled_ && speculative &&
                                first_layer == 1;
+    ple_started = reads_step && n == 1 && !direct_prefix;
+    if (ple_started) {
+      read_step_ = n;
+      read_start_ = speculative ? 0 : kStepPrefetchInputBytes;
+    }
     constexpr std::uint64_t kPrefixKey = std::uint64_t{1} << 35;
     if (!Run(session, key | kPrefixKey, !direct_prefix, prefix, error_msg,
              false, !direct_prefix)) {
@@ -407,10 +443,12 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
     return ForwardBody(session, n, n_logits, logits != nullptr, speculative,
                        sparse, start_pos, graph ? graph_pool_grid : pool_grid,
                        first_layer, c.num_layers, error_msg, checkpoints, graph,
-                       shared ? session.mapped_frontier_ : nullptr) &&
+                       shared ? session.mapped_frontier_ : nullptr, hidden) &&
            (plan == nullptr || n_logits == 0 ||
             ReadLoraStatus(s_.logits, n_logits, error_msg));
   };
+  if (late_rows && !PleFetch(session, tokens, speculative, error_msg))
+    return false;
   // The prefix is already queued. Wait once before the suffix so recording
   // its graph can reuse these pinned rows while the eager pass executes.
   if (graph && ple_pending_ && !WaitPle(error_msg)) {
@@ -421,6 +459,14 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
     if (plan != nullptr)
       submission.emplace(*plan, stream_);
     step_prefetch_ = graph && decode_prefetch_ && !speculative && n == 1;
+    if (reads_step) {
+      read_step_ = n;
+      read_start_ = ple_started ? kPlePrefetchBytes : 0;
+    }
+    step_started_ = step_prefetch_ && screen && read_step_ == 1 &&
+                            model_->head_sketch() != nullptr
+                        ? kHeadPrefetchBytes
+                        : 0;
     struct ScreenScope {
       const Executor* executor;
       ~ScreenScope() { executor->screen_selections_ = nullptr; }
@@ -494,6 +540,17 @@ std::vector<std::uint32_t> Executor::LayerHookBoundaries(
   return after;
 }
 
+std::size_t Executor::HookParkBytes() const {
+  const auto& c = config();
+  constexpr std::size_t rows = kHookParkedRows;
+  const auto norm = std::max(
+      rows * c.HcDim() * sizeof(float),
+      rows * XnHalfStride() * sizeof(__half) + Q8TiledBytes(rows, c.HcDim()));
+  return norm + rows * sizeof(float) *
+                    (c.HcDim() + c.hc_count * HcInjectParts(c.hidden_size) +
+                     c.hidden_size + c.hc_count);
+}
+
 bool Executor::RunLayerHook(Session& session, std::string* error_msg) const {
   // The host may read pinned buffers this pass still copies from (the PLE
   // rows), and `between` rewrites them: finish the queued layers first.
@@ -510,16 +567,19 @@ bool Executor::RunLayerHook(Session& session, std::string* error_msg) const {
   const auto mixed_ready = mixed_q8_ready_;
   const auto pending = pending_combine_;
   const auto moe_pending = moe_pending_;
+  const bool moe_pending_f32 = moe_pending_f32_;
   const auto defer = defer_residual_;
   const auto deferred = res_deferred_;
   const auto shexp_half = shexp_half_ready_;
   const auto selected = selected_logits_;
   const auto wide_rows = wide_rows_;
+  const bool hidden_pass = hidden_pass_;
   const auto prefetch_next = prefetch_next_;
   // A decode's Forward clears both on return.
   const bool prefetch_deferred = prefetch_deferred_;
   const auto routed_max_rows = routed_max_rows_;
   const auto routed_n_tiles = routed_n_tiles_;
+  const auto routed_int8_tiles = routed_int8_tiles_;
   const auto routed_wide_tiles = routed_wide_tiles_;
   const auto routed_down_tiles = routed_down_tiles_;
   const auto routed_tile_rows = routed_tile_rows_;
@@ -531,32 +591,32 @@ bool Executor::RunLayerHook(Session& session, std::string* error_msg) const {
   // combine's norm in xn_half/xn_q8t (otherwise xn), and a deferred residual
   // update in block_out/hc_defer_w.
   const Config& c = config();
-  constexpr std::size_t kParked = kHookParkedRows;
+  const std::size_t parked_rows = std::min(kHookParkedRows, scratch_rows_);
   struct Parked {
     void* buffer;
     std::size_t bytes;
   };
   std::vector<Parked> parked{
-      {s_.res, kParked * c.HcDim() * sizeof(float)},
-      {s_.inject,
-       kParked * c.hc_count * HcInjectParts(c.hidden_size) * sizeof(float)}};
+      {s_.res, parked_rows * c.HcDim() * sizeof(float)},
+      {s_.inject, parked_rows * c.hc_count * HcInjectParts(c.hidden_size) *
+                      sizeof(float)}};
   if (xn_half) {
-    parked.push_back({s_.xn_half, kParked * XnHalfStride() * sizeof(__half)});
-    parked.push_back({s_.xn_q8t, Q8TiledBytes(kParked, c.HcDim())});
+    parked.push_back(
+        {s_.xn_half, parked_rows * XnHalfStride() * sizeof(__half)});
+    parked.push_back({s_.xn_q8t, Q8TiledBytes(parked_rows, c.HcDim())});
   } else {
-    parked.push_back({s_.xn, kParked * c.HcDim() * sizeof(float)});
+    parked.push_back({s_.xn, parked_rows * c.HcDim() * sizeof(float)});
   }
   if (deferred) {
-    parked.push_back({s_.block_out, kParked * c.hidden_size * sizeof(float)});
-    parked.push_back({s_.hc_defer_w, kParked * c.hc_count * sizeof(float)});
+    parked.push_back(
+        {s_.block_out, parked_rows * c.hidden_size * sizeof(float)});
+    parked.push_back({s_.hc_defer_w, parked_rows * c.hc_count * sizeof(float)});
   }
   if (hook_park_ == nullptr) {
-    const std::size_t most =
-        kParked * (c.HcDim() * sizeof(float) + XnHalfStride() * sizeof(__half) +
-                   c.hc_count * HcInjectParts(c.hidden_size) * sizeof(float) +
-                   c.hidden_size * sizeof(float) + c.hc_count * sizeof(float)) +
-        Q8TiledBytes(kParked, c.HcDim());
-    if (!Check(hipMalloc(&hook_park_, most), "layer hook park", error_msg))
+    // Later hooks can run on a larger scratch set. Allocate once for the
+    // maximum, but never copy past the current set's row capacity.
+    if (!Check(hipMalloc(&hook_park_, HookParkBytes()), "layer hook park",
+               error_msg))
       return false;
   }
   auto* at = static_cast<std::uint8_t*>(hook_park_);
@@ -604,14 +664,17 @@ bool Executor::RunLayerHook(Session& session, std::string* error_msg) const {
   mixed_q8_ready_ = mixed_ready;
   pending_combine_ = pending;
   moe_pending_ = moe_pending;
+  moe_pending_f32_ = moe_pending_f32;
   defer_residual_ = defer;
   res_deferred_ = deferred;
   shexp_half_ready_ = shexp_half;
   selected_logits_ = selected;
   wide_rows_ = wide_rows;
+  hidden_pass_ = hidden_pass;
   prefetch_next_ = prefetch_next;
   routed_max_rows_ = routed_max_rows;
   routed_n_tiles_ = routed_n_tiles;
+  routed_int8_tiles_ = routed_int8_tiles;
   routed_wide_tiles_ = routed_wide_tiles;
   routed_down_tiles_ = routed_down_tiles;
   routed_tile_rows_ = routed_tile_rows;
@@ -713,7 +776,8 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
                            std::uint32_t first_layer, std::uint32_t end_layer,
                            std::string* error_msg,
                            std::span<PrefillCheckpoint* const> checkpoints,
-                           bool embeddings_ready, float* shared_logits) const {
+                           bool embeddings_ready, float* shared_logits,
+                           const HiddenSink* hidden) const {
   UseYarn(session);
   const Config& c = config();
   if (first_layer == 0) {
@@ -774,7 +838,7 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
     // Preserve all K/V/indexer rows and the final query's original tile.
     const bool last_attention = prefill_phase && !session.mtp_enabled_ &&
                                 il + 1 == c.num_layers && n_logits == 1 &&
-                                checkpoints.empty();
+                                checkpoints.empty() && hidden == nullptr;
     if (l.linear) {
       GdnCheckpoint capture;
       for (const auto* checkpoint : checkpoints) {
@@ -803,7 +867,8 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
     // Keep aligned tiles and at least 96 rows to retain the wide arithmetic.
     const auto needed = std::max(96U, n_logits);
     const auto skipped = prefill_phase && !session.mtp_enabled_ &&
-                                 il + 1 == c.num_layers && n > needed
+                                 hidden == nullptr && il + 1 == c.num_layers &&
+                                 n > needed
                              ? (n - needed) / 128 * 128
                              : 0U;
     // Each row window's FFN combine reads the mixer write: give every one
@@ -881,6 +946,12 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
   EnsureRes32(n);
   if (end_layer < c.num_layers) {
     return true;
+  }
+  if (hidden != nullptr) {
+    return HcMix(model_->hc_head(), s_.res, false, s_.mixed, nullptr, n,
+                 error_msg) &&
+           (*hidden)({start_pos, n, c.hidden_size, s_.mixed, stream_},
+                     error_msg);
   }
   // The checkpoints' last rows and the requested tail share one head pass:
   // the head is bound by its 400 MB of weights, and each row's logits do
@@ -1006,14 +1077,15 @@ bool Executor::MixerInput(const DeviceLayer& l, std::uint32_t il,
       l.ssm_alpha_beta.type == GgmlType::kF16 &&
       l.ssm_alpha_beta.cols == l.ssm_in.cols && !HasMixerInputLora(l);
   mix_next_ = l.linear ? &l.ssm_in : &l.attn_qkv;
-  // The mixer's own small reads leave DRAM idle in one-token steps.
+  // The mixer's own small reads leave DRAM idle in decode passes.
   // A sparse layer's indexer then runs beside the input projection, which
   // reads DRAM at full rate: warm the indexer's weights instead.
-  if (rows == 1 && sparse && !l.linear)
+  if (sparse && !l.linear)
     Prefetch(rows, &l.indexer_k, kPrefetchInputBytes, &l.indexer_q,
              kPrefetchInputBytes);
-  else if (rows == 1)
-    Prefetch(rows, mix_next_, kPrefetchInputBytes);
+  else
+    Prefetch(rows, mix_next_,
+             rows == 1 ? kPrefetchInputBytes : kPrefetchRowsInputBytes);
   const bool ok = HcMix(l.hc_attn, s_.res, normed, s_.mixed, s_.inject, rows,
                         error_msg, half_only);
   mix_next_ = nullptr;
@@ -1027,7 +1099,8 @@ bool Executor::FfnOutput(const DeviceLayer& l, std::uint32_t rows,
   // experts) and the shared expert's tiled Q8 rows, or its F16 rows
   // too when its projections are BF16 ones uploaded as F16 (Q8_K_XL):
   // then the mixer writes F16 rows alone. Custom MoeFfn stages and
-  // shared gate and up updates can read the F32 rows directly.
+  // shared gate and up updates can read the F32 rows directly, and the
+  // routed Q4_K kernel's quantizer does.
   const bool shexp_half =
       l.shexp_gate.f16_projection && l.shexp_up.f16_projection &&
       l.shexp_down.f16_projection && DenseF16Route(l.shexp_gate, rows) &&
@@ -1038,7 +1111,7 @@ bool Executor::FfnOutput(const DeviceLayer& l, std::uint32_t rows,
                       ((l.shexp_gate.type == GgmlType::kQ8_0 &&
                         l.shexp_up.type == GgmlType::kQ8_0) ||
                        shexp_half) &&
-                      !HasSharedInputLora(l);
+                      !HasSharedInputLora(l) && !Int8Experts(l);
   Combine(s_.res, l.hc_ffn.norm.f32(), rows, InjectWeights(l.hc_ffn),
           &l.hc_ffn);
   mix_next_ = &l.router;
@@ -1051,6 +1124,40 @@ bool Executor::FfnOutput(const DeviceLayer& l, std::uint32_t rows,
   if (!ok)
     moe_vec_pending_ = false;
   return ok;
+}
+
+bool Executor::KeepHiddenRow(Session& session, std::uint32_t row,
+                             std::string* error_msg) const {
+  if (!session.mtp_enabled_ || session.owner_ != this ||
+      row >= std::max(options_.max_speculative, max_copy_rows())) {
+    AssignError(error_msg, "invalid kept trunk hidden row");
+    return false;
+  }
+  if (row == 0)
+    return true;
+  const auto dim = std::size_t{config().HcDim()};
+  return Check(
+      hipMemcpyAsync(session.mtp_.target_hidden,
+                     session.mtp_.target_hidden + row * dim,
+                     dim * sizeof(float), hipMemcpyDeviceToDevice, stream_),
+      "kept hidden row", error_msg);
+}
+
+bool Executor::CopyTrunkHidden(const Session& session, std::span<float> hidden,
+                               std::string* error_msg) const {
+  if (!session.mtp_enabled_ || session.owner_ != this ||
+      session.position_ == 0 || hidden.empty() ||
+      hidden.size() % config().HcDim() != 0 ||
+      hidden.size() / config().HcDim() >
+          std::min(session.position_, options_.max_speculative)) {
+    AssignError(error_msg, "invalid trunk hidden diagnostic input");
+    return false;
+  }
+  return Check(hipMemcpyAsync(hidden.data(), session.mtp_.target_hidden,
+                              hidden.size_bytes(), hipMemcpyDeviceToHost,
+                              stream_),
+               "trunk hidden download", error_msg) &&
+         Drained("trunk hidden", error_msg);
 }
 
 const float* Executor::NextNorm(std::uint32_t il) const {
@@ -1067,6 +1174,10 @@ bool Executor::ReadLoraStatus(const float* logits, std::uint32_t rows,
   if (!Check(hipMemsetAsync(flags, 0, rows * sizeof(*flags), stream_),
              "adapter status reset", error_msg))
     return false;
+  // A screened head quantizes s_.mixed with fmaxf, which can hide a NaN row
+  // before bounds are written; check the F32 head input before checking bounds.
+  if (screen_selections_ != nullptr)
+    hip::CheckLoraLogits(s_.mixed, flags, rows, config().hidden_size, stream_);
   pass_lora_->check_logits(logits, flags, rows, config().vocab_size, stream_);
   return Check(hipMemcpyAsync(tokens_host_, flags, rows * sizeof(*flags),
                               hipMemcpyDeviceToHost, stream_),
@@ -1118,7 +1229,7 @@ bool Executor::MaterializeGdnOn(const Session& session, std::string* error_msg,
       }
     }
     if (!Check(hipGetLastError(), "recurrent chain", error_msg) ||
-        !Check(hipStreamSynchronize(stream), "recurrent chain", error_msg))
+        !Check(Synchronize(stream), "recurrent chain", error_msg))
       return false;
   }
   const std::uint32_t keep = session.gdn_pending_.exchange(0);
@@ -1157,7 +1268,7 @@ bool Executor::MaterializeGdnOn(const Session& session, std::string* error_msg,
       return false;
   }
   return Check(hipGetLastError(), "state rollback", error_msg) &&
-         Check(hipStreamSynchronize(stream), "state rollback", error_msg);
+         Check(Synchronize(stream), "state rollback", error_msg);
 }
 
 bool Executor::Rollback(Session& session, std::uint32_t keep,
@@ -1326,7 +1437,7 @@ bool Executor::Rollback(Session& session, std::uint32_t keep,
   // Start it only once the remaining operation is the stream drain.
   if (direct && !download(logits))
     return false;
-  if (!Check(hipStreamSynchronize(stream_), "rollback", error_msg)) {
+  if (!Check(Synchronize(stream_), "rollback", error_msg)) {
     return false;
   }
   if (logits != nullptr && !direct) {
@@ -1812,7 +1923,7 @@ bool Executor::RestoreSnapshot(Session& session,
   if (layout.images.empty())
     session.ConfigureVision(nullptr, nullptr, stream_);
   // The session's queued work targets buffers the copies overwrite.
-  if (!Check(hipStreamSynchronize(stream_), "restore drain", error_msg)) {
+  if (!Check(Synchronize(stream_), "restore drain", error_msg)) {
     return false;
   }
   const bool borrowed = deferred && deferred->registry_ == session.snapshots_;
@@ -2483,6 +2594,8 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
              "token upload", error_msg)) {
     return false;
   }
+  if (token || candidates)
+    Prefetch(n, &l.attn_qkv, kPrefetchDraftBytes);
   if (!reuse_embedding) {
     // MTP embeds shifted token IDs. Visual information arrives in the trunk
     // hidden stream; image embeddings belong only to the target input.
@@ -2569,6 +2682,7 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
     // F16 rows.
     kv.c12 = nullptr;
     kv.c12_side = nullptr;
+    kv.c11 = {};
     if (!DenseBatch(kv, s_.mixed, s_.qg, n, error_msg) ||
         !PrepareAttention(s_.qg, kv.rows, nullptr, l.attn_k_norm.f32(), nullptr,
                           nullptr, attn.k_cache, attn.v_cache, n, 0,
@@ -2670,6 +2784,8 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
            last_only || final_experts)) {
     return false;
   }
+  if (draft_subset)
+    PrefetchDraftHead();
   Combine(s_.mtp_res, nullptr, tail_rows);
   if (trace &&
       !copy_trace(s_.block_out +

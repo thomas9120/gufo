@@ -32,7 +32,20 @@ void Check(hipError_t error) {
     throw std::runtime_error(hipGetErrorString(error));
 }
 
+__global__ void EvictCachesKernel(const uint4* data, std::size_t count) {
+  unsigned acc = 0;
+  for (std::size_t i = blockIdx.x * blockDim.x + threadIdx.x; i < count;
+       i += gridDim.x * blockDim.x)
+    acc ^= data[i].x;
+  asm volatile(".rept 16384\n v_mov_b32_e32 %0, %0\n .endr" : "+v"(acc));
+}
+
 }  // namespace
+
+void EvictCaches(const void* data, std::size_t bytes, hipStream_t stream) {
+  hipLaunchKernelGGL(EvictCachesKernel, dim3(160), dim3(256), 0, stream,
+                     static_cast<const uint4*>(data), bytes / sizeof(uint4));
+}
 
 const Qwen4expOps& OpsForHidden(std::uint32_t hidden) {
   static constexpr Qwen4expOps kFlashNext = DefaultOps<kFlashNextGeometry>();
@@ -65,6 +78,37 @@ std::size_t RopeSinCosMismatches(const float* values, std::size_t count) {
   for (const std::uint8_t value : differs)
     mismatches += value;
   return mismatches;
+}
+
+namespace {
+
+/// Holds a workgroup's room, all of the LDS a workgroup can have, until the
+/// host clears `*hold` or `ticks` of the 100 MHz counter have passed.
+__launch_bounds__(256) __global__
+    void OccupyKernel(const std::uint32_t* hold, std::uint32_t* started,
+                      std::uint64_t ticks) {
+  __shared__ std::uint32_t room[16000];
+  room[threadIdx.x] = blockIdx.x;
+  __syncthreads();
+  if (threadIdx.x == 0)
+    __hip_atomic_fetch_add(started, 1U, __ATOMIC_RELAXED,
+                           __HIP_MEMORY_SCOPE_SYSTEM);
+  const std::uint64_t begin = __builtin_readsteadycounter();
+#pragma unroll 1
+  while (__hip_atomic_load(const_cast<std::uint32_t*>(hold), __ATOMIC_RELAXED,
+                           __HIP_MEMORY_SCOPE_SYSTEM) != 0 &&
+         __builtin_readsteadycounter() - begin < ticks)
+    __builtin_amdgcn_s_sleep(100);
+  if (room[(threadIdx.x + 1) % 256] != blockIdx.x)
+    __builtin_trap();
+}
+
+}  // namespace
+
+void OccupyGpu(int blocks, const std::uint32_t* hold, std::uint32_t* started,
+               std::uint64_t ticks, hipStream_t stream) {
+  hipLaunchKernelGGL(OccupyKernel, dim3(blocks), dim3(256), 0, stream, hold,
+                     started, ticks);
 }
 
 }  // namespace gufo::models::qwen4exp::rocm::testing

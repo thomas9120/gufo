@@ -353,20 +353,26 @@ Arguments:
 Model & Output:
   -m, --model <DIR>         MiniMax H3 model directory
   -o, --output <MP4>        Destination MP4 path
-      --preset <NAME>       exact, exact-1344x768, fast, aggressive, or dev (default: exact)
+      --preset <NAME>       exact, exact-1344x768, fast, aggressive or dev (default: exact); with a --lora trained for few steps, turbo, turbo-960x544 or turbo-1344x768
       --first-frame <FILE>  FL2VA first-frame anchor (PNG/JPEG/WebP, display orientation)
       --last-frame <FILE>   FL2VA last-frame anchor; with --first-frame the first stretches to the canvas and the last is cover-cropped
+      --reference <FILE>    Ref2VA image, video or audio file to follow; repeat it for more, in the order the prompt numbers them (<Picture 1>, <Video 1>, <Audio 1>)
+
+LoRA:
+      --lora <PATH>               Apply LoRA safetensors files at scale 1, in CSV order
+      --lora-scaled <PATH:SCALE>  Apply LoRA safetensors files at their scales, in CSV order
 
 Denoising:
-      --seed <N>           Noise RNG seed (default: 42)
-      --width <N>          Override preset internal canvas width
-      --height <N>         Override preset internal canvas height
-      --output-width <N>   Override preset encoded width
-      --output-height <N>  Override preset encoded height
-      --frames <N>         Override preset frame count (22+17n)
-      --steps <N>          Override preset denoising evaluations
-      --blocks <N>         Override preset active DiT prefix blocks
-      --reuse <N>          Override preset denoiser reuse interval (1 = off)
+      --seed <N>            Noise RNG seed (default: 42)
+      --width <N>           Override preset internal canvas width
+      --height <N>          Override preset internal canvas height
+      --output-width <N>    Override preset encoded width
+      --output-height <N>   Override preset encoded height
+      --aspect-ratio <W:H>  Canvas shape within the preset's size, from 1:4 to 4:1 (such as 16:9, 1:1 or 9:16)
+      --frames <N>          Override preset frame count (22+17n), or the length of the only reference with sound
+      --steps <N>           Override preset denoising evaluations
+      --blocks <N>          Override preset active DiT prefix blocks
+      --reuse <N>           Override preset denoiser reuse interval (1 = off)
 
 Diagnostics:
       --attention-kernel <NAME>  row-parallel or scalar (default: row-parallel)
@@ -387,7 +393,7 @@ exit 0
 --- stdout
 Transcribe a recording with native speech recognition.
 
-Usage: gufo transcribe [OPTIONS] [AUDIO] [OPTIONS] [AUDIO]...
+Usage: gufo transcribe [OPTIONS] [AUDIO]...
 
 Arguments:
   [AUDIO]...  The WAV file to transcribe, when --audio is not given
@@ -420,7 +426,7 @@ exit 0
 --- stdout
 Synthesize speech, or answer a spoken or written message in interleaved text and speech or in text, with a speech model that supports it.
 
-Usage: gufo speak [OPTIONS] [TEXT] [OPTIONS] [TEXT]...
+Usage: gufo speak [OPTIONS] [TEXT]...
 
 Arguments:
   [TEXT]...  The text to speak, when --text is not given
@@ -459,7 +465,7 @@ exit 0
 --- stdout
 Answer typed decision questions about text, images and audio with a decision model.
 
-Usage: gufo decide [OPTIONS] [OPTIONS]
+Usage: gufo decide [OPTIONS]
 
 Options:
   -h, --help  Print help
@@ -467,7 +473,7 @@ Options:
 Model:
   -m, --model <PATH>   Decision model artifact
       --mmproj <GGUF>  Image/audio projector sidecar of models that take one
-  -c, --context <N>    Longest complete decision prompt (default: 8192)
+  -c, --context <N>    Longest complete decision prompt (default: the model's, usually 8192)
 
 Input:
   -f, --request <JSON>  Request file (default: standard input)
@@ -644,7 +650,7 @@ error: unexpected argument '--no-such-option' found
 
   tip: to pass '--no-such-option' as a value, use '-- --no-such-option'
 
-Usage: gufo transcribe [OPTIONS] [AUDIO] [OPTIONS] [AUDIO]...
+Usage: gufo transcribe [OPTIONS] [AUDIO]...
 
 For more information, try '--help'.
 === gufo speak --no-such-option
@@ -654,7 +660,7 @@ error: unexpected argument '--no-such-option' found
 
   tip: to pass '--no-such-option' as a value, use '-- --no-such-option'
 
-Usage: gufo speak [OPTIONS] [TEXT] [OPTIONS] [TEXT]...
+Usage: gufo speak [OPTIONS] [TEXT]...
 
 For more information, try '--help'.
 === gufo decide --no-such-option
@@ -662,7 +668,7 @@ exit 2
 --- stderr
 error: unexpected argument '--no-such-option' found
 
-Usage: gufo decide [OPTIONS] [OPTIONS]
+Usage: gufo decide [OPTIONS]
 
 For more information, try '--help'.
 === gufo diagnose --no-such-option
@@ -727,20 +733,26 @@ Arguments:
 Model & Output:
   -m, --model <DIR>         MiniMax H3 model directory
   -o, --output <MP4>        Destination MP4 path
-      --preset <NAME>       exact, exact-1344x768, fast, aggressive, or dev (default: exact)
+      --preset <NAME>       exact, exact-1344x768, fast, aggressive or dev (default: exact); with a --lora trained for few steps, turbo, turbo-960x544 or turbo-1344x768
       --first-frame <FILE>  FL2VA first-frame anchor (PNG/JPEG/WebP, display orientation)
       --last-frame <FILE>   FL2VA last-frame anchor; with --first-frame the first stretches to the canvas and the last is cover-cropped
+      --reference <FILE>    Ref2VA image, video or audio file to follow; repeat it for more, in the order the prompt numbers them (<Picture 1>, <Video 1>, <Audio 1>)
+
+LoRA:
+      --lora <PATH>               Apply LoRA safetensors files at scale 1, in CSV order
+      --lora-scaled <PATH:SCALE>  Apply LoRA safetensors files at their scales, in CSV order
 
 Denoising:
-      --seed <N>           Noise RNG seed (default: 42)
-      --width <N>          Override preset internal canvas width
-      --height <N>         Override preset internal canvas height
-      --output-width <N>   Override preset encoded width
-      --output-height <N>  Override preset encoded height
-      --frames <N>         Override preset frame count (22+17n)
-      --steps <N>          Override preset denoising evaluations
-      --blocks <N>         Override preset active DiT prefix blocks
-      --reuse <N>          Override preset denoiser reuse interval (1 = off)
+      --seed <N>            Noise RNG seed (default: 42)
+      --width <N>           Override preset internal canvas width
+      --height <N>          Override preset internal canvas height
+      --output-width <N>    Override preset encoded width
+      --output-height <N>   Override preset encoded height
+      --aspect-ratio <W:H>  Canvas shape within the preset's size, from 1:4 to 4:1 (such as 16:9, 1:1 or 9:16)
+      --frames <N>          Override preset frame count (22+17n), or the length of the only reference with sound
+      --steps <N>           Override preset denoising evaluations
+      --blocks <N>          Override preset active DiT prefix blocks
+      --reuse <N>           Override preset denoiser reuse interval (1 = off)
 
 Diagnostics:
       --attention-kernel <NAME>  row-parallel or scalar (default: row-parallel)
@@ -939,6 +951,10 @@ Storage:
       --manifest <PATH>  Pinned H3 manifest override
       --ttl <SEC>        Completed-artifact TTL in seconds (default: 3600)
 
+LoRA:
+      --lora <PATH>               Apply LoRA safetensors files at scale 1, in CSV order
+      --lora-scaled <PATH:SCALE>  Apply LoRA safetensors files at their scales, in CSV order
+
 Server:
   -i, --host <IP>              Bind address
   -p, --port <N>               Port to listen on
@@ -965,6 +981,7 @@ Model:
       --served-model-name <NAME>   Public API model ID (repeatable; the first is primary)
       --lora <NAME=PATH>           Register a LoRA adapter for the Qwen-Image-2.1 transformer; requests select it by name (repeatable)
       --lora-default <NAME:SCALE>  Apply a registered --lora to requests that omit 'loras' (repeatable)
+      --lora-sigmas <NAME:SIGMAS>  Noise schedule a few-step --lora needs, as [shift:]S,S,... with one value per step (repeatable)
       --steps-default <N>          Denoising steps for requests that omit 'steps' (2-100)
 
 Server:
@@ -1040,7 +1057,7 @@ Model:
   -m, --model <PATH>              Decision model artifact
       --mmproj <GGUF>             Image/audio projector sidecar of models that take one
       --served-model-name <NAME>  Public API model ID (repeatable; the first is primary)
-  -c, --context <N>               Longest complete decision prompt (default: 8192)
+  -c, --context <N>               Longest complete decision prompt (default: the model's, usually 8192)
 
 Server:
   -i, --host <IP>              Bind address
@@ -1166,6 +1183,10 @@ Storage:
       --root <DIR>       Storage root for persistent video jobs (default: video-jobs)
       --manifest <PATH>  Pinned H3 manifest override
       --ttl <SEC>        Completed-artifact TTL in seconds (default: 3600)
+
+LoRA:
+      --lora <PATH>               Apply LoRA safetensors files at scale 1, in CSV order
+      --lora-scaled <PATH:SCALE>  Apply LoRA safetensors files at their scales, in CSV order
 
 Server:
   -i, --host <IP>              Bind address
@@ -1311,6 +1332,7 @@ Error: --port must be between 0 and 65535
 exit 2
 --- stderr
 error: a value is required for '--log-level <LEVEL>' but none was supplied
+  [possible values: error, warn, info, debug]
 
 For more information, try '--help'.
 === gufo prompt --model missing.gguf hello
@@ -1323,13 +1345,15 @@ as gufo prompt --model missing.gguf hello
 === gufo prompt --temperature x hello
 exit 2
 --- stderr
-error: invalid value 'x' for '--temperature <T>': not a number
-
-Usage: gufo prompt [OPTIONS] [PROMPT]...
+error: invalid value 'x' for '--temperature <T>': invalid float literal
 
 For more information, try '--help'.
 === gufo prompt --temperature 0x1p-1 --model missing.gguf a
-as gufo prompt --model missing.gguf hello
+exit 2
+--- stderr
+error: invalid value '0x1p-1' for '--temperature <T>': invalid float literal
+
+For more information, try '--help'.
 === gufo chat --model missing.gguf
 as gufo prompt --model missing.gguf hello
 === gufo bench --model missing.gguf
@@ -1337,9 +1361,7 @@ as gufo prompt --model missing.gguf hello
 === gufo bench -p x
 exit 2
 --- stderr
-error: Invalid token counts for -p
-
-Usage: gufo bench [OPTIONS]
+error: invalid value 'x' for '--n-prompt <n,n,...>': must be whole numbers separated by commas
 
 For more information, try '--help'.
 === gufo video --model missing a cat
@@ -1357,20 +1379,26 @@ Arguments:
 Model & Output:
   -m, --model <DIR>         MiniMax H3 model directory
   -o, --output <MP4>        Destination MP4 path
-      --preset <NAME>       exact, exact-1344x768, fast, aggressive, or dev (default: exact)
+      --preset <NAME>       exact, exact-1344x768, fast, aggressive or dev (default: exact); with a --lora trained for few steps, turbo, turbo-960x544 or turbo-1344x768
       --first-frame <FILE>  FL2VA first-frame anchor (PNG/JPEG/WebP, display orientation)
       --last-frame <FILE>   FL2VA last-frame anchor; with --first-frame the first stretches to the canvas and the last is cover-cropped
+      --reference <FILE>    Ref2VA image, video or audio file to follow; repeat it for more, in the order the prompt numbers them (<Picture 1>, <Video 1>, <Audio 1>)
+
+LoRA:
+      --lora <PATH>               Apply LoRA safetensors files at scale 1, in CSV order
+      --lora-scaled <PATH:SCALE>  Apply LoRA safetensors files at their scales, in CSV order
 
 Denoising:
-      --seed <N>           Noise RNG seed (default: 42)
-      --width <N>          Override preset internal canvas width
-      --height <N>         Override preset internal canvas height
-      --output-width <N>   Override preset encoded width
-      --output-height <N>  Override preset encoded height
-      --frames <N>         Override preset frame count (22+17n)
-      --steps <N>          Override preset denoising evaluations
-      --blocks <N>         Override preset active DiT prefix blocks
-      --reuse <N>          Override preset denoiser reuse interval (1 = off)
+      --seed <N>            Noise RNG seed (default: 42)
+      --width <N>           Override preset internal canvas width
+      --height <N>          Override preset internal canvas height
+      --output-width <N>    Override preset encoded width
+      --output-height <N>   Override preset encoded height
+      --aspect-ratio <W:H>  Canvas shape within the preset's size, from 1:4 to 4:1 (such as 16:9, 1:1 or 9:16)
+      --frames <N>          Override preset frame count (22+17n), or the length of the only reference with sound
+      --steps <N>           Override preset denoising evaluations
+      --blocks <N>          Override preset active DiT prefix blocks
+      --reuse <N>           Override preset denoiser reuse interval (1 = off)
 
 Diagnostics:
       --attention-kernel <NAME>  row-parallel or scalar (default: row-parallel)
@@ -1391,9 +1419,7 @@ Error: the selected H3 preset requires --output
 === gufo video --frames x
 exit 2
 --- stderr
-error: invalid value 'x' for '--frames <N>': not a 32-bit integer
-
-Usage: gufo video [OPTIONS] [PROMPT]...
+error: invalid value 'x' for '--frames <N>': invalid digit found in string
 
 For more information, try '--help'.
 === gufo transcribe missing.wav

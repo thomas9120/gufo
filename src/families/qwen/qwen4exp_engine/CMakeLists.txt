@@ -34,12 +34,15 @@ set(QWEN4EXP_ENGINE_HIP_SOURCES
   rocm/draft_head.hip.cpp
   rocm/kernels.hip.cpp
   rocm/kernels_attention.hip.cpp
+  rocm/kernels_c11.hip.cpp
   rocm/kernels_select.hip.cpp
   rocm/kernels_gdn.hip.cpp
   rocm/kernels_gemm.hip.cpp
   rocm/kernels_regw_gemm.hip.cpp
   rocm/kernels_routed_gemm.hip.cpp
+  rocm/kernels_routed_int8.hip.cpp
   rocm/kernels_small_gemm.hip.cpp
+  rocm/kernels_step_reader.hip.cpp
   rocm/kernels_moe.hip.cpp
   rocm/w8a8_wave64.hip)
 add_library(gufo_qwen_qwen4exp_engine STATIC EXCLUDE_FROM_ALL
@@ -49,6 +52,8 @@ add_library(gufo_qwen_qwen4exp_engine STATIC EXCLUDE_FROM_ALL
   drivers.cpp
   engine.cpp
   engine_batch.cpp
+  engine_draft_vocabulary.cpp
+  engine_encode.cpp
   engine_lora.cpp
   engine_plan.cpp
   engine_screen.cpp
@@ -56,13 +61,18 @@ add_library(gufo_qwen_qwen4exp_engine STATIC EXCLUDE_FROM_ALL
   engine_text.cpp
   rocm/batch.cpp
   rocm/blaslt.cpp
+  rocm/c11_weights.cpp
   rocm/device_model.cpp
   rocm/executor.cpp
   rocm/executor_layers.cpp
+  rocm/executor_pack.cpp
   rocm/executor_pair.cpp
   rocm/executor_passes.cpp
+  rocm/executor_prefetch.cpp
   rocm/executor_screen.cpp
+  rocm/executor_shared_expert.cpp
   rocm/stages.cpp
+  rocm/step_reader.cpp
   runner.cpp
   ${QWEN4EXP_ENGINE_HIP_SOURCES})
 set_source_files_properties(${QWEN4EXP_ENGINE_HIP_SOURCES}
@@ -76,6 +86,12 @@ set_source_files_properties(rocm/draft_head.hip.cpp
   TARGET_DIRECTORY gufo_qwen_qwen4exp_engine
   PROPERTIES COMPILE_OPTIONS
   "${GUFO_CLANG_OPTION}-fno-fast-math;${GUFO_CLANG_OPTION}-ffp-contract=off")
+# Test builds trap when a kernel leaves its LDS arrays.
+if (BUILD_TESTING)
+  set_source_files_properties(rocm/kernels_attention.hip.cpp
+    TARGET_DIRECTORY gufo_qwen_qwen4exp_engine
+    PROPERTIES COMPILE_DEFINITIONS GUFO_CHECK_KERNEL_BOUNDS)
+endif()
 set_target_properties(gufo_qwen_qwen4exp_engine PROPERTIES
   POSITION_INDEPENDENT_CODE ON)
 target_compile_options(gufo_qwen_qwen4exp_engine PRIVATE

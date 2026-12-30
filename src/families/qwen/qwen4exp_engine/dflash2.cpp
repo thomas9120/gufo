@@ -11,9 +11,13 @@
 #include <stdexcept>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
+#include <vector>
 
 #include "src/families/qwen/qwen4exp_engine/dflash2_metadata.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/dflash2_kernels.hpp"
+#include "src/families/qwen/qwen4exp_mmq/qwen4exp_mmq.h"
+#include "src/runtime/hip/buffer_sink.hpp"
 #include "src/runtime/logging/logging.hpp"
 
 namespace gufo::models::qwen4exp {
@@ -68,11 +72,15 @@ struct Dflash2::Impl {
   Target target{};
   d2::Shape sh{};  // the drafter's widths (a d2::kShapes entry)
   std::vector<void*> allocs;
+  std::size_t held_bytes = 0;  // of allocs, with the runtime's rounding
+  ::gufo::hip::CountingSink* counter = nullptr;
   float theta = 1e4f, eps = 1e-6f, softcap = 0.f;
   bool causal = false;  // dflash.attention.causal: block-causal attention
   int mask_id = 0;
   int head_rows = 0;
-  void* head2 = nullptr;  // draft-only Q2_K copy of the target head
+  void* head2 = nullptr;         // draft-only Q2_K copy of the target head, or
+  const void* sketch = nullptr;  // the target head's sketch in its place
+  void* sketch_scratch = nullptr;
 
   struct Layer {
     const float *attn_norm, *ffn_norm, *q_norm, *k_norm, *aconv_base,
@@ -134,11 +142,19 @@ struct Dflash2::Impl {
     propose_graphs.clear();
   }
 
+  /// Bytes of the draft-only Q2_K head.
+  [[nodiscard]] std::size_t RoundedHeadBytes() const {
+    return static_cast<std::size_t>(head_rows) * (sh.embd / 256) * 84;
+  }
   template<class T>
   T* Alloc(std::size_t n) {
+    if (counter != nullptr)
+      return counter->Take<T>(n);
     void* p = nullptr;
-    Check(hipMalloc(&p, std::max<std::size_t>(1, n) * sizeof(T)), "scratch");
+    const std::size_t bytes = std::max<std::size_t>(1, n) * sizeof(T);
+    Check(hipMalloc(&p, bytes), "scratch");
     allocs.push_back(p);
+    held_bytes += hip::DeviceHeapBytes(bytes);
     return static_cast<T*>(p);
   }
   ~Impl() {
@@ -192,11 +208,12 @@ Dflash2::Dflash2(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
 Dflash2::~Dflash2() = default;
 
 std::unique_ptr<Dflash2> Dflash2::Open(const std::string& path,
-                                       const Target& target,
-                                       std::string* error) {
+                                       const Target& target, std::string* error,
+                                       ::gufo::hip::CountingSink* counter) {
   try {
     auto ip = std::make_unique<Impl>();
     Impl& D = *ip;
+    D.counter = counter;
     std::string err;
     D.reader = GgufReader::OpenFile(path, &err);
     if (!D.reader)
@@ -223,7 +240,8 @@ std::unique_ptr<Dflash2> Dflash2::Open(const std::string& path,
     };
     auto upload = [&](const GgufTensorInfo& t) -> const void* {
       void* p = D.Alloc<char>(t.size_bytes);
-      copy(t.data, t.size_bytes, p);
+      if (counter == nullptr)
+        copy(t.data, t.size_bytes, p);
       total += t.size_bytes;
       return p;
     };
@@ -295,10 +313,13 @@ std::unique_ptr<Dflash2> Dflash2::Open(const std::string& path,
     D.coef = D.Alloc<float>(R * sh.conv_coef());
     D.hid = D.Alloc<float>(R * d2::kRank);
     D.logits = D.Alloc<float>(R * static_cast<std::size_t>(D.head_rows));
-    D.head2 =
-        D.Alloc<char>(static_cast<std::size_t>(D.head_rows) * (E / 256) * 84);
-    d2::HeadToQ2K(nullptr, target.output, HeadFormat(target), D.head_rows, E,
-                  D.head2);
+    if (counter != nullptr && target.head_sketch)
+      (void)D.Alloc<char>(qwen4exp_mmq_head_sketch_estimate_scratch_bytes());
+    else
+      D.head2 = D.Alloc<char>(D.RoundedHeadBytes());
+    if (counter == nullptr)
+      d2::HeadToQ2K(nullptr, target.output, HeadFormat(target), D.head_rows, E,
+                    D.head2);
     D.cand_v = D.Alloc<float>(R * d2::kShortlist);
     D.cand_x = D.Alloc<float>(R * d2::kShortlist);
     D.cand_i = D.Alloc<int>(R * d2::kShortlist);
@@ -322,26 +343,32 @@ std::unique_ptr<Dflash2> Dflash2::Open(const std::string& path,
     D.vraw = D.Alloc<float>(static_cast<std::size_t>(kLayers) * kInjectRows *
                             sh.kv());
     constexpr unsigned kShared = hipHostMallocMapped | hipHostMallocCoherent;
-    Check(hipHostMalloc(reinterpret_cast<void**>(&D.h_in), 2 * S * sizeof(int),
-                        kShared),
-          "pinned");
     D.h_out_bytes = R * (3 * sizeof(int) + d2::kTopK * 2 * sizeof(int));
-    Check(hipHostMalloc(reinterpret_cast<void**>(&D.h_out), D.h_out_bytes,
-                        kShared),
-          "pinned");
-    // The mask row: the target's embedding of the mask token.
-    D.h_in[0] = D.mask_id;
-    d2::EmbedRow(nullptr, sh, target.token_embd, EmbdFormat(target), D.h_in,
-                 D.mask);
-    Check(hipDeviceSynchronize(), "mask");
-    for (const auto& region : D.reader->GetMappedRegions())
-      ::gufo::platform::ReleaseMappedPages(region.data, region.size);
+    if (counter != nullptr) {
+      void* unused = nullptr;
+      (void)counter->Pinned(&unused, 2 * S * sizeof(int) + D.h_out_bytes,
+                            "pinned", kShared);
+    } else {
+      Check(hipHostMalloc(reinterpret_cast<void**>(&D.h_in),
+                          2 * S * sizeof(int), kShared),
+            "pinned");
+      Check(hipHostMalloc(reinterpret_cast<void**>(&D.h_out), D.h_out_bytes,
+                          kShared),
+            "pinned");
+      // The mask row: the target's embedding of the mask token.
+      D.h_in[0] = D.mask_id;
+      d2::EmbedRow(nullptr, sh, target.token_embd, EmbdFormat(target), D.h_in,
+                   D.mask);
+      Check(hipDeviceSynchronize(), "mask");
+      for (const auto& region : D.reader->GetMappedRegions())
+        ::gufo::platform::ReleaseMappedPages(region.data, region.size);
+    }
     std::unique_ptr<Dflash2> out(new Dflash2(std::move(ip)));
     out->weight_bytes_ = total;
     out->width_ = static_cast<std::size_t>(E);
     out->feature_ = spec.feature;
     out->target_layers_ = spec.target_layers;
-    if (server::Logger::Enabled(server::LogLevel::kInfo))
+    if (counter == nullptr && server::Logger::Enabled(server::LogLevel::kInfo))
       server::Logger::Info("gufo.dflash2", spec.Info());
     return out;
   } catch (const std::exception& e) {
@@ -356,6 +383,26 @@ std::size_t Dflash2::StateBytes() const noexcept {
              sizeof(_Float16) +
          (kRingRows + kWindow) * WindowRowBytes() +
          kTableRows * sizeof(std::int32_t);
+}
+
+void Dflash2::UseHeadSketch(const void* sketch) {
+  Impl& D = *impl_;
+  if (sketch == nullptr)
+    return;
+  D.sketch_scratch =
+      D.Alloc<char>(qwen4exp_mmq_head_sketch_estimate_scratch_bytes());
+  D.sketch = sketch;
+  std::erase(D.allocs, D.head2);
+  D.held_bytes -= hip::DeviceHeapBytes(D.RoundedHeadBytes());
+  (void)hipFree(std::exchange(D.head2, nullptr));
+}
+
+std::size_t Dflash2::HeldBytes() const noexcept {
+  return impl_->held_bytes;
+}
+
+std::size_t Dflash2::HostBytes() const noexcept {
+  return 2 * S * sizeof(int) + impl_->h_out_bytes;
 }
 
 bool Dflash2::HasSubset() const noexcept {
@@ -671,18 +718,26 @@ void Dflash2::Propose(hipStream_t s, std::span<Request> req,
                 "head rows");
       hh = D.hc16;
     }
-    // a shortlist from the draft-only Q2_K head, its exact head-row logits, the
-    // best 16. The draft vocabulary shortlists the head's leading rows and
-    // adds its table's rows, exactly scored.
+    // a shortlist from the head's sketch (or the draft-only Q2_K copy), its
+    // exact head-row logits, the best 16. The draft vocabulary shortlists the
+    // head's leading rows and adds its table's rows, exactly scored.
     {
-      const void* w = D.head2;
-      float* y = D.logits;
       const int m = subset ? D.target.prefix : D.head_rows;
       const int n = subset ? D.target.prefix : D.target.vocab;
-      d2::GemvK(s, 10, 1, &w, &m, E, hh, &y, hrows, D.qa, D.qs, D.xs, D.xs16,
-                false, invariant);
+      if (D.sketch != nullptr) {
+        if (qwen4exp_mmq_head_sketch_estimate(
+                D.sketch, D.head_rows, E, hh, hrows, n, D.logits, m,
+                reinterpret_cast<std::uint32_t*>(D.tk_ws), D.sketch_scratch,
+                s) != 0)
+          throw std::runtime_error("dflash2: head sketch");
+      } else {
+        const void* w = D.head2;
+        float* y = D.logits;
+        d2::GemvK(s, 10, 1, &w, &m, E, hh, &y, hrows, D.qa, D.qs, D.xs, D.xs16,
+                  false, invariant);
+      }
       d2::TopK(s, D.logits, m, n, hrows, D.tk_ws, D.cand_v, D.cand_i,
-               d2::kShortlist);
+               d2::kShortlist, D.sketch != nullptr);
       d2::Rescore(s, sh, D.target.output, HeadFormat(D.target),
                   D.target.output_planar, hh, D.cand_i, hrows, D.cand_x);
       if (subset) {
@@ -703,7 +758,8 @@ void Dflash2::Propose(hipStream_t s, std::span<Request> req,
       }
     }
     // the selector's GEMV reads the Q2_K head's int8 copy of the rows
-    D.Gemv(s, D.sel_hidden, d2::kRank, E, hh, D.hid, hrows, true, invariant);
+    D.Gemv(s, D.sel_hidden, d2::kRank, E, hh, D.hid, hrows, D.sketch == nullptr,
+           invariant);
     d2::DequantRows256(s, D.scb.type, D.scb.w, D.tk_ids, hrows * d2::kTopK,
                        D.succ_f);
     d2::DequantRows256(s, D.pcb.type, D.pcb.w, D.tk_ids, hrows * d2::kTopK,

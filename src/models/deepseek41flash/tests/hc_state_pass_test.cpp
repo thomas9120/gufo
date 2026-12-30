@@ -6,12 +6,14 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <random>
+#include <thread>
 #include <vector>
 
 #include "ds41_v41.h"
@@ -110,8 +112,9 @@ bool Case(uint32_t n, int rows, std::mt19937& rng) {
 
 /* An attention close that stores no state and the deferred FFN close behind
  * it against the two closes that pass the state through memory: identical
- * state, mixes and rows, with the FP16 rows to_half would give. */
-bool DeferredCase(uint32_t n, std::mt19937& rng) {
+ * state, mixes and rows, with the FP16 rows to_half would give. With `summed`
+ * the FFN close adds no routed rows (a TP2 rank's), like six rows of zeros. */
+bool DeferredCase(uint32_t n, bool summed, std::mt19937& rng) {
   constexpr uint32_t kRows = 6;
   const float eps = 1e-6f;
   const std::size_t dims = (std::size_t)n * kDim, state = dims * kHc;
@@ -120,7 +123,8 @@ bool DeferredCase(uint32_t n, std::mt19937& rng) {
         *h2 = Device(std::vector<float>(state)),
         *y0 = Device(Random(dims, -2.0f, 2.0f, rng)),
         *y = Device(Random(dims, -2.0f, 2.0f, rng)),
-        *x = Device(Random(dims * kRows, -2.0f, 2.0f, rng)),
+        *x = Device(summed ? std::vector<float>(dims * kRows)
+                           : Random(dims * kRows, -2.0f, 2.0f, rng)),
         *norm_w = Device(Random(kDim, 0.5f, 1.5f, rng)),
         *fn =
             Device(Random((std::size_t)kMix * kHc * kDim, -0.05f, 0.05f, rng));
@@ -148,10 +152,10 @@ bool DeferredCase(uint32_t n, std::mt19937& rng) {
       ds41_v41_hc_state_pass(y0, nullptr, 0, post[0], comb[0], got_h, nullptr,
                              pre[0], norm_w, got_xn[0], got_half[0], fn,
                              got_mix[0], kHc, kDim, eps, n) == 0 &&
-      ds41_v41_hc_state_pass_deferred(y0, post[0], comb[0], y, x, kRows,
-                                      post[1], comb[1], got_h, pre[1], norm_w,
-                                      got_xn[1], got_half[1], fn, got_mix[1],
-                                      kHc, kDim, eps, n) == 0 &&
+      ds41_v41_hc_state_pass_deferred(
+          y0, post[0], comb[0], y, summed ? nullptr : x, summed ? 0 : kRows,
+          post[1], comb[1], got_h, pre[1], norm_w, got_xn[1], got_half[1], fn,
+          got_mix[1], kHc, kDim, eps, n) == 0 &&
       ds41_v41_to_half(want_xn[0], want_half[0], dims) == 0 &&
       ds41_v41_to_half(want_xn[1], want_half[1], dims) == 0 &&
       hipDeviceSynchronize() == hipSuccess;
@@ -171,7 +175,7 @@ bool DeferredCase(uint32_t n, std::mt19937& rng) {
              equal(want_xn[i], got_xn[i], dims * sizeof(float)) &&
              equal(want_half[i], got_half[i], dims * sizeof(uint16_t));
   }
-  std::printf("hc deferred closes n=%u: %s\n", n,
+  std::printf("hc deferred closes n=%u%s: %s\n", n, summed ? " summed" : "",
               !ok    ? "launch failed"
               : same ? "identical"
                      : "FAIL");
@@ -210,7 +214,8 @@ bool MixCase(uint32_t n, std::mt19937& rng) {
                          want[0] + t * kMix, want[1] + t * kHc,
                          want[2] + t * kHc, want[3] + t * kHc * kHc, kHc, kDim,
                          eps, iters, hc_eps, 1, nullptr, 0) == 0;
-  ok = ok &&
+  /* The unordered launch shares its partial sums with the one before. */
+  ok = ok && hipDeviceSynchronize() == hipSuccess &&
        ds41_v41_hc_mix(fn, h, scale, base, got[0], got[1], got[2], got[3], kHc,
                        kDim, eps, iters, hc_eps, n, nullptr, 1) == 0 &&
        hipDeviceSynchronize() == hipSuccess;
@@ -230,6 +235,114 @@ bool MixCase(uint32_t n, std::mt19937& rng) {
     (void)hipFree(want[i]);
     (void)hipFree(got[i]);
   }
+  return ok && same;
+}
+
+/* Mixes on a side stream (a streamed decoder's expert prediction) overlapping
+ * the null stream's must leave both sides' outputs as they are alone. */
+bool OverlappedMixCase(uint32_t n, std::mt19937& rng) {
+  constexpr int kRounds = 400;
+  float* const fn =
+      Device(Random((std::size_t)kMix * kHc * kDim, -0.02f, 0.02f, rng));
+  float* const scale = Device(Random(3, 0.5f, 1.5f, rng));
+  float* const base = Device(Random(kMix, -1.0f, 1.0f, rng));
+  const std::size_t state = (std::size_t)n * kHc * kDim;
+  float* const h[2] = {Device(Random(state, -1.0f, 1.0f, rng)),
+                       Device(Random(state, -1.0f, 1.0f, rng))};
+  /* Per side: mixes, pre, post and comb of n tokens. */
+  const std::size_t rows = (std::size_t)n * 2 * kMix;
+  float* const out[2] = {Device(std::vector<float>(rows)),
+                         Device(std::vector<float>(rows))};
+  hipStream_t side = nullptr;
+  bool ok = fn && scale && base && h[0] && h[1] && out[0] && out[1] &&
+            hipStreamCreateWithFlags(&side, hipStreamNonBlocking) == hipSuccess;
+  const auto mix = [&](int i, hipStream_t stream) {
+    float* const pre = out[i] + (std::size_t)n * kMix;
+    float* const post = pre + (std::size_t)n * kHc;
+    return ds41_v41_hc_mix(fn, h[i], scale, base, out[i], pre, post,
+                           post + (std::size_t)n * kHc, kHc, kDim, 1e-6f, 20,
+                           1e-6f, n, stream, 0) == 0;
+  };
+  std::vector<float> want[2];
+  for (int i = 0; i < 2 && ok; ++i) {
+    ok = mix(i, nullptr) && hipDeviceSynchronize() == hipSuccess;
+    want[i] = Host(out[i], rows);
+  }
+  int wrong = 0;
+  for (int round = 0; round < kRounds && ok; ++round) {
+    for (int k = 0; k < 4 && ok; ++k)
+      ok = mix(0, nullptr) && mix(1, side);
+    ok = ok && hipDeviceSynchronize() == hipSuccess;
+    for (int i = 0; i < 2 && ok; ++i)
+      wrong += Host(out[i], rows) != want[i];
+  }
+  for (float* p : {fn, scale, base, h[0], h[1], out[0], out[1]})
+    (void)hipFree(p);
+  if (side)
+    (void)hipStreamDestroy(side);
+  std::printf("overlapped mixes n=%u: %d of %d outputs differ\n", n, wrong,
+              2 * kRounds);
+  return ok && wrong == 0;
+}
+
+/* The close of a decode step's attention half reads the post, comb and pre of
+ * an unordered mix that counts no steps, so it must be an ordinary launch: one
+ * behind a ticket would not wait for the mix. A step that the host counts late
+ * holds the mix back, and the close must still give the bits it gives behind
+ * an ordinary mix. */
+bool HeldMixCase(std::mt19937& rng) {
+  constexpr uint32_t n = 1;
+  const float eps = 1e-6f, hc_eps = 1e-6f;
+  const uint32_t iters = 20;
+  const std::size_t state = (std::size_t)n * kHc * kDim,
+                    out = (std::size_t)n * kDim,
+                    coefficients = (std::size_t)n * (2 * kHc + kHc * kHc);
+  float* const h = Device(Random(state, -2.0f, 2.0f, rng));
+  float* const y = Device(Random(out, -2.0f, 2.0f, rng));
+  float* const fn =
+      Device(Random((std::size_t)kMix * kHc * kDim, -0.05f, 0.05f, rng));
+  float* const scale = Device(Random(3, 0.5f, 1.5f, rng));
+  float* const base = Device(Random(kMix, -0.5f, 0.5f, rng));
+  float* const norm_w = Device(Random(kDim, 0.5f, 1.5f, rng));
+  float* const mixes = Device(std::vector<float>((std::size_t)n * kMix));
+  /* Coefficients that an earlier mix left, unlike this one's. */
+  float* const pre = Device(Random(coefficients, 2.0f, 3.0f, rng));
+  float* const next = Device(std::vector<float>(state));
+  float* const xn = Device(std::vector<float>(out));
+  uint32_t* gate = nullptr;
+  bool ok = h && y && fn && scale && base && norm_w && mixes && pre && next &&
+            xn &&
+            hipHostMalloc(&gate, sizeof(uint32_t), hipHostMallocCoherent) ==
+                hipSuccess;
+  if (ok)
+    __atomic_store_n(gate, 0u, __ATOMIC_RELEASE);
+  float* const post = pre + (std::size_t)n * kHc;
+  float* const comb = post + (std::size_t)n * kHc;
+  const auto mix = [&](const ds41_v41_ticket* after) {
+    return ds41_v41_hc_mix(fn, h, scale, base, mixes, pre, post, comb, kHc,
+                           kDim, eps, iters, hc_eps, n, nullptr, after ? 1 : 0,
+                           after) == 0;
+  };
+  const auto close = [&] {
+    return ds41_v41_hc_expand_collapse_norm(y, h, post, comb, next, pre, norm_w,
+                                            xn, kHc, kDim, eps, n) == 0;
+  };
+  const ds41_v41_ticket held{gate, 1};
+  ok = ok && hipDeviceSynchronize() == hipSuccess && mix(&held) && close();
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  if (gate)
+    __atomic_store_n(gate, 1u, __ATOMIC_RELEASE);
+  ok = ok && hipDeviceSynchronize() == hipSuccess;
+  const auto held_state = Host(next, state), held_xn = Host(xn, out);
+  ok = ok && mix(nullptr) && close() && hipDeviceSynchronize() == hipSuccess;
+  const auto want_state = Host(next, state), want_xn = Host(xn, out);
+  const bool same = held_state == want_state && held_xn == want_xn;
+  std::printf("hc close behind a held-back mix %s\n", !ok    ? "launch failed"
+                                                      : same ? "identical"
+                                                             : "FAIL");
+  for (float* p : {h, y, fn, scale, base, norm_w, mixes, pre, next, xn})
+    (void)hipFree(p);
+  (void)hipHostFree(gate);
   return ok && same;
 }
 
@@ -293,6 +406,67 @@ bool ExpandCollapseCase(uint32_t n, int rows, std::mt19937& rng) {
        {h, y, x, post, comb, pre, norm_w, want_h, got_h, want_xn, got_xn})
     (void)hipFree(p);
   return ok && same;
+}
+
+// The guessed experts are the router's own choice for inputs that are the
+// guess's, but for the norms' weights, when three experts stand out for each
+// token: the likeliest of every token first, and none twice.
+bool RouteGuessCase(std::mt19937& rng) {
+  constexpr uint32_t kExperts = 384, kTokens = 2;
+  const uint64_t bytes = ds41_v41_route_sketch_bytes(kExperts, kDim);
+  if (bytes == 0 || ds41_v41_route_sketch_bytes(kExperts, kDim - 256) != 0)
+    return false;
+  const auto x = Random(kTokens * kDim, -1.0f, 1.0f, rng);
+  const auto from = Random(kDim, 0.5f, 1.5f, rng);
+  const auto to = Random(kDim, 0.5f, 1.5f, rng);
+  const auto bias = Random(kExperts, -0.2f, 0.2f, rng);
+  auto w = Random((std::size_t)kExperts * kDim, -0.1f, 0.1f, rng);
+  // The likeliest first; none a multiple of 128 rows from another.
+  const int32_t planted[kTokens][3] = {{383, 5, 200}, {17, 5, 301}};
+  for (uint32_t t = 0; t < kTokens; ++t)
+    for (std::size_t g = 0; g < 3; ++g)
+      for (uint32_t i = 0; i < kDim; ++i)
+        w[(std::size_t)planted[t][g] * kDim + i] +=
+            std::copysign(0.06f - 0.015f * (float)g, x[t * kDim + i]);
+  std::vector<uint16_t> narrow(w.size());
+  for (std::size_t i = 0; i < w.size(); ++i) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &w[i], 4);
+    narrow[i] = static_cast<uint16_t>(bits >> 16);
+  }
+  uint16_t* d_w = nullptr;
+  void* sketch = nullptr;
+  int32_t* ids = nullptr;
+  bool ok =
+      hipMalloc(&d_w, narrow.size() * sizeof(uint16_t)) == hipSuccess &&
+      hipMemcpy(d_w, narrow.data(), narrow.size() * sizeof(uint16_t),
+                hipMemcpyHostToDevice) == hipSuccess &&
+      hipMalloc(&sketch, bytes) == hipSuccess &&
+      hipMalloc(&ids, DS41_V41_ROUTE_GUESSES * sizeof(int32_t)) == hipSuccess;
+  float *d_x = Device(x), *d_from = Device(from), *d_to = Device(to),
+        *d_bias = Device(bias);
+  ok = ok &&
+       ds41_v41_route_sketch(d_w, d_from, d_to, kExperts, kDim, sketch) == 0;
+  const std::vector<int32_t> wants[] = {
+      {383, 5, 200}, {383, 17, 5, 200, 301}, {383, 5, 200}};
+  // In turn: the kernel leaves its words ready for the next launch.
+  for (const std::vector<int32_t>& want : wants) {
+    std::vector<int32_t> got(want.size(), -1);
+    ok = ok &&
+         hipMemset(ids, 0xff, want.size() * sizeof(int32_t)) == hipSuccess &&
+         hipDeviceSynchronize() == hipSuccess &&
+         ds41_v41_guess_routes(sketch, d_x, want.size() > 3 ? kTokens : 1,
+                               d_bias, ids, want.size(), kExperts, kDim) == 0 &&
+         hipDeviceSynchronize() == hipSuccess &&
+         hipMemcpy(got.data(), ids, got.size() * sizeof(int32_t),
+                   hipMemcpyDeviceToHost) == hipSuccess &&
+         got == want;
+  }
+  std::printf("route guess: %s\n", ok ? "as expected" : "FAIL");
+  for (void* p : {(void*)d_w, sketch, (void*)ids, (void*)d_x, (void*)d_from,
+                  (void*)d_to, (void*)d_bias})
+    (void)hipFree(p);
+  return ok;
 }
 
 bool RouterFusedCase(uint32_t n, std::mt19937& rng) {
@@ -527,13 +701,18 @@ int main(int argc, char** argv) {
     for (int rows : {-1, 0, 6})
       ok = Case(n, rows, rng) && ok;
   for (uint32_t n : {16u, 37u})
-    ok = DeferredCase(n, rng) && ok;
-  for (uint32_t n : {2u, 5u, 6u, 9u, 16u})
+    for (bool summed : {false, true})
+      ok = DeferredCase(n, summed, rng) && ok;
+  ok = HeldMixCase(rng) && ok;
+  for (uint32_t n : {2u, 5u, 6u, 9u, 16u, 17u, 20u, 40u})
     ok = MixCase(n, rng) && ok;
+  for (uint32_t n : {1u, 5u, 16u})
+    ok = OverlappedMixCase(n, rng) && ok;
   /* Up to 16 tokens take the split kernels, more the one-block form. */
   for (uint32_t n : {1u, 4u, 8u, 16u, 17u})
     for (int rows : {0, 6})
       ok = ExpandCollapseCase(n, rows, rng) && ok;
+  ok = RouteGuessCase(rng) && ok;
   for (uint32_t n : {1u, 2u, 3u, 4u, 5u, 8u, 13u, 16u, 32u})
     ok = RouterFusedCase(n, rng) && ok;
   return ok ? 0 : 1;

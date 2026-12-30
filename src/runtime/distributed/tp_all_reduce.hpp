@@ -34,30 +34,41 @@ struct TpAllReduce {
     std::shared_ptr<TpCommunicator> communicator);
 
 /// One row-split output of a gather (QueueGather): this rank's packed `rows`
-/// x `cols[rank]` block of `element_bytes`-byte elements (2 or 4) lies at
-/// `offset` bytes into the sent region on both ranks, and the joined full
-/// rows go to `out` (GatherColumns), which must not overlap the region.
+/// x `cols[rank]` block of `element_bytes`-byte elements (2 or 4) is sent, and
+/// the joined full rows go to `out` (GatherColumns), which must not overlap
+/// the sent region. A region holds its blocks one after the other, each
+/// starting on a 16-byte boundary: a rank's offsets follow its own columns.
 struct GatherBlock {
-  std::size_t offset{0};
   void* out{nullptr};
   std::size_t rows{0};
   std::size_t cols0{0};
   std::size_t cols1{0};
   std::size_t element_bytes{4};
+  std::size_t out_stride{0};  ///< elements between rows of `out`, 0 if packed
 };
-/// The bytes a block takes in the sent region: the wider rank's block,
-/// rounded to 16 bytes, so both ranks place the next block at one offset.
-[[nodiscard]] std::size_t GatherBlockBytes(std::size_t rows, std::size_t cols0,
-                                           std::size_t cols1,
-                                           std::size_t element_bytes) noexcept;
+/// The bytes a rank's block of `cols` columns takes in its region.
+[[nodiscard]] constexpr std::size_t GatherBlockBytes(
+    std::size_t rows, std::size_t cols, std::size_t element_bytes) noexcept {
+  return (rows * cols * element_bytes + 15) / 16 * 16;
+}
+/// The bytes of the wider rank's region, which both ranks send.
+[[nodiscard]] std::size_t GatherRegionBytes(
+    std::span<const GatherBlock> blocks) noexcept;
 /// Queues one exchange of the region at `own` holding `blocks` on `stream`
 /// without waiting: the GPU stages the region, waits for the peer's and joins
 /// each block, so both ranks hold the same full rows. Fails, queuing nothing,
-/// for a region over MaxPartialBytes or blocks that do not fit it in order.
-/// CheckQueued reports a failed exchange.
+/// for a region over MaxPartialBytes.
+/// CheckQueued reports a failed exchange. With `step`, a gather that takes a
+/// single launch adds one to the device counter `step->done` once the rows are
+/// stored, so a launch without the stream's barrier can wait for them alone.
+struct GatherStep {
+  std::uint32_t* done{nullptr};
+  bool counted{false};  ///< set when the gather will add its step
+};
 [[nodiscard]] bool QueueGather(TpCommunicator& communicator, const void* own,
                                std::span<const GatherBlock> blocks,
-                               hipStream_t stream, std::string* error);
+                               hipStream_t stream, std::string* error,
+                               GatherStep* step = nullptr);
 
 /// QueueGather in two halves, so the stream computes other work while the
 /// region is in flight: StartGather queues the staging of a single block's
@@ -66,7 +77,9 @@ struct GatherBlock {
 /// at `own` and the block's output unread and unwritten, including one more
 /// StartGather on the same communicator (QueuePartial's rule) or gathers on
 /// another communicator. Finish every started gather, in order per
-/// communicator, before CheckQueued.
+/// communicator, before CheckQueued. A null `own` says that this rank's
+/// columns are in the block's output already: they are sent from there, may be
+/// read before the finish, and only the peer's are stored.
 struct StartedGather {
   TpCommunicator::QueuedPartial queued;
   const void* own{nullptr};
@@ -77,6 +90,59 @@ struct StartedGather {
                                const GatherBlock& block, hipStream_t stream,
                                StartedGather* started, std::string* error);
 void FinishGather(const StartedGather& started, hipStream_t stream);
+
+/// A gather whose joined rows only one rank needs: rank r computed its columns
+/// of all rows, sends the `rows[r]` ones that the peer keeps, and joins the
+/// `rows[1 - r]` ones it keeps itself. StartCross sends this rank's packed
+/// block at `send`; FinishCross joins `own`, its packed block of the rows it
+/// keeps, with the peer's into `out`. StartGather's rules hold for both blocks.
+/// Rows at `send` lie `send_stride` elements apart (0: packed), so a rank can
+/// send columns from the full rows it wrote them to; a null `own` says that its
+/// columns of the kept rows are in `out` already.
+struct CrossGather {
+  void* out{nullptr};
+  std::size_t rows[2]{};
+  std::size_t cols[2]{};
+  std::size_t element_bytes{4};
+  std::size_t send_stride{0};
+  std::size_t out_stride{0};  ///< elements between rows of `out`, 0 if packed
+};
+struct StartedCross {
+  TpCommunicator::QueuedPartial queued;
+  CrossGather gather;
+  std::uint32_t rank{0};
+};
+[[nodiscard]] bool StartCross(TpCommunicator& communicator, const void* send,
+                              const CrossGather& gather, hipStream_t stream,
+                              StartedCross* started, std::string* error);
+void FinishCross(const StartedCross& started, const void* own,
+                 hipStream_t stream);
+
+/// An array of rows that both ranks end up holding whole, while each computed
+/// a part of them. Rows take a multiple of 16 bytes and start on one.
+struct RowArray {
+  void* rows{nullptr};
+  std::size_t row_bytes{0};
+};
+/// The exchange of up to kRowArrays arrays' rows in one region, in the two
+/// halves of StartGather and FinishGather and under their rules: rank 0
+/// computed rows 0 to `split` of `rows`, rank 1 the rest. StartRows sends this
+/// rank's rows, FinishRows stores the peer's in place; between them this
+/// rank's rows may be read, and the peer's not touched.
+inline constexpr std::size_t kRowArrays = 4;
+struct StartedRows {
+  TpCommunicator::QueuedPartial queued;
+  RowArray arrays[kRowArrays]{};
+  std::size_t count{0};
+  std::size_t rows{0};
+  std::size_t split{0};
+  std::uint32_t rank{0};
+};
+[[nodiscard]] bool StartRows(TpCommunicator& communicator,
+                             std::span<const RowArray> arrays, std::size_t rows,
+                             std::size_t split, hipStream_t stream,
+                             StartedRows* started, std::string* error);
+void FinishRows(const StartedRows& started, hipStream_t stream);
 
 }  // namespace gufo::distributed
 

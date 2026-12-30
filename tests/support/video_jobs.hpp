@@ -30,6 +30,8 @@ struct VideoJobServiceOptions {
   std::function<std::string()> id_factory;
   std::function<std::int64_t()> now;
   VideoModel::Runner runner;
+  std::function<bool()> device_lost;
+  std::vector<ext::VideoLora> loras;
 };
 
 /// Jobs waiting in the queue and the one running, if any.
@@ -42,7 +44,8 @@ class VideoJobService {
 public:
   explicit VideoJobService(VideoJobServiceOptions options)
       : options_(std::move(options)),
-        model_(options_.model_root, options_.source_manifest, options_.runner) {
+        model_(options_.model_root, options_.source_manifest, options_.runner,
+               options_.device_lost, options_.loras) {
     // The model's own context, but for the clock and the IDs.
     model_calls_ = model_.calls();
     GufoVideoJobsHost host = model_calls_;
@@ -60,6 +63,15 @@ public:
                 id.size());
         });
       };
+    host.check_references = [](void* context, void* payload,
+                               const GufoVideoJobsBytes* paths,
+                               std::size_t count, GufoVideoJobsBytesFn seconds,
+                               void* seconds_ctx, GufoVideoJobsBytesFn message,
+                               void* message_ctx) noexcept {
+      const auto& calls = Of(context).model_calls_;
+      return calls.check_references(calls.context, payload, paths, count,
+                                    seconds, seconds_ctx, message, message_ctx);
+    };
     host.generate = [](void* context, void* payload,
                        const GufoVideoJobGeneration* generation,
                        GufoVideoJobsBytesFn telemetry, void* telemetry_ctx,
@@ -67,6 +79,10 @@ public:
       const auto& calls = Of(context).model_calls_;
       return calls.generate(calls.context, payload, generation, telemetry,
                             telemetry_ctx, error, error_ctx);
+    };
+    host.device_lost = [](void* context) noexcept {
+      const auto& calls = Of(context).model_calls_;
+      return calls.device_lost(calls.context);
     };
     const std::string root = ServePathBytes(options_.storage_root);
     std::vector<GufoServeBytes> aliases;
@@ -80,6 +96,7 @@ public:
             static_cast<std::int64_t>(options_.artifact_ttl.count()),
         .aliases = aliases.data(),
         .aliases_len = aliases.size(),
+        .loras = !options_.loras.empty(),
     };
     jobs_.reset(gufo_video_jobs_new(
         &service, &host,
@@ -128,7 +145,7 @@ private:
   }
 
   VideoJobServiceOptions options_;
-  VideoModel model_{{}, {}, {}};
+  VideoModel model_{{}, {}, {}, {}};
   GufoVideoJobsHost model_calls_{};
   std::string error_;
   std::unique_ptr<GufoVideoJobs, Free> jobs_;

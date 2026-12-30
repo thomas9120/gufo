@@ -9,6 +9,7 @@
 
 #include "src/families/qwen/qwen4exp_engine/rocm/executor.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/executor_internal.hpp"
+#include "src/runtime/hip/buffer_sink.hpp"
 
 namespace gufo::models::qwen4exp::rocm {
 namespace {
@@ -32,36 +33,26 @@ struct Executor::ScreenList {
   std::array<float, kKeptEntries> logits;
 };
 
-bool Executor::AllocateScreen(std::vector<void*>& buffers, std::string* error) {
+bool Executor::AllocateScreen(hip::BufferSink& sink) {
   const std::size_t vocab = config().vocab_size;
   // Zeroed once; every screened head leaves the words zero again.
-  screen_scratch_ = Alloc<std::uint8_t>(
-      buffers, qwen4exp_mmq_q8_0p_screen_scratch_bytes(), error);
-  screen_row_ = Alloc<float>(buffers, vocab, error);
+  screen_scratch_ =
+      sink.Take<std::uint8_t>(qwen4exp_mmq_q8_0p_screen_scratch_bytes());
+  screen_row_ = sink.Take<float>(vocab);
   const std::size_t words =
       (kQuietSlots + screen_slots_.size()) * ((vocab + 31) / 32);
-  screen_masks_ = Alloc<unsigned>(buffers, words, error);
+  screen_masks_ = sink.Take<unsigned>(words);
   constexpr std::size_t kEntries = kScreenRows * kKeptEntries;
-  void* mapped = nullptr;
-  if (!Check(host_allocations_.Allocate(&screen_masks_host_,
-                                        words * sizeof(unsigned)),
-             "pinned screen masks", error) ||
-      !Check(host_allocations_.Allocate(
-                 &screen_kept_host_, kEntries * sizeof(*screen_kept_host_),
-                 hipHostMallocMapped | hipHostMallocCoherent),
-             "pinned screened rows", error) ||
-      !Check(hipHostGetDevicePointer(&mapped, screen_kept_host_, 0),
-             "mapped screened rows", error))
+  constexpr unsigned kShared = hipHostMallocMapped | hipHostMallocCoherent;
+  if (!sink.Pinned(&screen_masks_host_, words * sizeof(unsigned),
+                   "pinned screen masks") ||
+      !sink.Pinned(&screen_kept_host_, kEntries * sizeof(*screen_kept_host_),
+                   "pinned screened rows", kShared) ||
+      !sink.Mapped(&screen_kept_, screen_kept_host_, "mapped screened rows") ||
+      !sink.Pinned(&screen_list_host_, sizeof(ScreenList),
+                   "pinned head row list", kShared) ||
+      !sink.Mapped(&screen_list_, screen_list_host_, "mapped head row list"))
     return false;
-  screen_kept_ = static_cast<qwen4exp_mmq_screen_entry*>(mapped);
-  if (!Check(host_allocations_.Allocate(
-                 &screen_list_host_, sizeof(ScreenList),
-                 hipHostMallocMapped | hipHostMallocCoherent),
-             "pinned head row list", error) ||
-      !Check(hipHostGetDevicePointer(&mapped, screen_list_host_, 0),
-             "mapped head row list", error))
-    return false;
-  screen_list_ = static_cast<ScreenList*>(mapped);
   screen_used_.fill(kKeptEntries);
   return true;
 }
@@ -88,9 +79,7 @@ bool Executor::PrepareScreen(std::span<const ScreenItem> items,
     const auto& plan = *items[quiet].plan;
     if (session.screen_inputs_ == nullptr &&
         !Check(hip::AllocateDevice(&session.screen_inputs_,
-                                   qwen4exp_mmq_q8_1_bytes(
-                                       static_cast<int>(kScreenRows),
-                                       static_cast<int>(config().hidden_size))),
+                                   ScreenInputBytes(kScreenRows)),
                "screened head inputs", error))
       return false;
     const auto rows = static_cast<std::uint32_t>(plan.rows.size());
@@ -164,36 +153,67 @@ bool Executor::PrepareScreenRow(std::uint32_t i, const ScreenPlan::Row& row,
   return true;
 }
 
+std::size_t Executor::ScreenInputBytes(std::uint32_t rows) const {
+  const std::uint32_t cols = model_->output().cols;
+  return model_->output_bf16().empty()
+             ? qwen4exp_mmq_q8_1_bytes(static_cast<int>(rows),
+                                       static_cast<int>(cols))
+             : std::size_t{rows} * cols * sizeof(float);
+}
+
 bool Executor::ScreenedHead(std::uint32_t rows, float* bounds,
                             std::string* error) const {
-  // The vector route Dense takes: the same quantized rows, kept for
-  // FullHeadRow.
+  // The vector route Dense takes: the same input rows, kept for FullHeadRow.
   const auto& head = model_->output();
-  Q8Input q;
-  if (rows > kScreenRows || MatrixRows(rows) ||
-      !Quantize(s_.mixed, rows, head.cols, &q, error))
+  const bool bf16 = !model_->output_bf16().empty();
+  const void* input = s_.mixed;
+  if (rows > kScreenRows || MatrixRows(rows))
     return false;
-  if (q.data == nullptr) {
+  if (!bf16) {
+    Q8Input q;
+    if (!Quantize(s_.mixed, rows, head.cols, &q, error))
+      return false;
+    input = q.data;
+  }
+  if (input == nullptr) {
     AssignError(error, "screened head outside the vector route");
     return false;
   }
   const int n = static_cast<int>(rows);
   const int k = static_cast<int>(head.cols);
-  const std::size_t stride = qwen4exp_mmq_q8_1_bytes(1, k);
+  const std::size_t stride = ScreenInputBytes(1);
   for (const auto& copy : screen_copies_)
     if (!Check(hipMemcpyAsync(
                    copy.to,
-                   static_cast<const std::uint8_t*>(q.data) + copy.row * stride,
+                   static_cast<const std::uint8_t*>(input) + copy.row * stride,
                    copy.rows * stride, hipMemcpyDeviceToDevice, stream_),
                "screened head inputs", error))
       return false;
-  const auto screen = model_->output_q6k().empty()
-                          ? qwen4exp_mmq_q8_0p_screen_head_preq
-                          : qwen4exp_mmq_q6_Kp_screen_head_preq;
-  if (screen(model_->target_head().data, model_->head_sketch(), q.data, bounds,
-             screen_scratch_, static_cast<int>(head.rows), n, k,
-             screen_selections_, screen_masks_, screen_kept_, stream_) == 0)
+  qwen4exp_mmq_progress* const progress =
+      model_->head_sketch() != nullptr ? TrackLaunch() : nullptr;
+  const auto launch = [&](auto screen, const auto* x) {
+    return screen(model_->target_head().data, model_->head_sketch(), x, bounds,
+                  screen_scratch_, static_cast<int>(head.rows), n, k,
+                  screen_selections_, screen_masks_, screen_kept_, stream_,
+                  progress) == 0;
+  };
+  if (bf16 ? launch(qwen4exp_mmq_bf16_screen_head, s_.mixed)
+           : launch(model_->output_q6k().empty()
+                        ? qwen4exp_mmq_q8_0p_screen_head_preq
+                        : qwen4exp_mmq_q6_Kp_screen_head_preq,
+                    input)) {
+    // The screen scans the first of the sketch's two codes, and the launches
+    // behind it leave DRAM time for the start of the next step.
+    TrackedReads(
+        progress, model_->head_sketch(),
+        qwen4exp_mmq_head_sketch_bytes(static_cast<int>(head.rows), k) / 2);
+    if (progress != nullptr && step_started_ != 0) {
+      const PrefetchRanges start = StepStart(0, step_started_);
+      for (int i = 0; i < start.count; ++i)
+        step_reader_.Reads(start.data[i], start.bytes[i]);
+    }
     return true;
+  }
   AssignError(error, "screened head failed");
   return false;
 }
@@ -219,14 +239,18 @@ ScreenedRow Executor::ReadScreenedRow(std::uint32_t row) const {
   return result;
 }
 
-bool Executor::PlanarHeadRows(const void* x_q8, float* out, std::uint32_t rows,
-                              hipStream_t stream, std::string* error) const {
+bool Executor::ScreenedHeadRow(const void* input, float* out,
+                               hipStream_t stream, std::string* error) const {
   const auto& head = model_->target_head();
+  if (!model_->output_bf16().empty()) {
+    HeadBF16(static_cast<const float*>(input), out, 1, stream);
+    return true;
+  }
   const auto project = model_->output_q6k().empty()
                            ? qwen4exp_mmq_q8_0p_dense_vec_preq
                            : qwen4exp_mmq_q6_Kp_head_preq;
-  if (project(head.data, x_q8, out, static_cast<int>(head.rows),
-              static_cast<int>(rows), static_cast<int>(head.cols), stream) == 0)
+  if (project(head.data, input, out, static_cast<int>(head.rows), 1,
+              static_cast<int>(head.cols), stream) == 0)
     return true;
   AssignError(error, "output head projection failed");
   return false;
@@ -238,8 +262,7 @@ const void* Executor::ScreenedInput(const Session& session, std::uint64_t pass,
       session.screen_inputs_ == nullptr || screen_row_ == nullptr)
     return nullptr;
   return static_cast<const std::uint8_t*>(session.screen_inputs_) +
-         row * std::size_t{qwen4exp_mmq_q8_1_bytes(
-                   1, static_cast<int>(model_->output().cols))};
+         row * ScreenInputBytes(1);
 }
 
 ScreenedRow Executor::ReadAllowedRow(
@@ -262,14 +285,20 @@ ScreenedRow Executor::ReadAllowedRow(
     for (auto bits = mask->words[w]; bits != 0; bits &= bits - 1)
       screen_list_host_->tokens[listed++] =
           static_cast<std::int32_t>(32 * w) + std::countr_zero(bits);
-  const auto project = model_->output_q6k().empty()
-                           ? qwen4exp_mmq_q8_0p_head_rows_preq
-                           : qwen4exp_mmq_q6_Kp_head_rows_preq;
-  if (project(model_->target_head().data, input, static_cast<int>(head.rows),
-              static_cast<int>(head.cols), screen_list_->tokens.data(),
-              static_cast<int>(count), screen_list_->logits.data(),
-              beside_stream_) != 0 ||
-      hipStreamSynchronize(beside_stream_) != hipSuccess)
+  const auto project = [&](auto rows, const auto* x) {
+    return rows(model_->target_head().data, x, static_cast<int>(head.rows),
+                static_cast<int>(head.cols), screen_list_->tokens.data(),
+                static_cast<int>(count), screen_list_->logits.data(),
+                beside_stream_);
+  };
+  if ((!model_->output_bf16().empty()
+           ? project(qwen4exp_mmq_bf16_head_rows,
+                     static_cast<const float*>(input))
+           : project(model_->output_q6k().empty()
+                         ? qwen4exp_mmq_q8_0p_head_rows_preq
+                         : qwen4exp_mmq_q6_Kp_head_rows_preq,
+                     input)) != 0 ||
+      Synchronize(beside_stream_) != hipSuccess)
     return result;
   for (std::size_t i = 0; i < count; ++i)
     if (const float value = screen_list_host_->logits[i]; std::isfinite(value))
@@ -294,14 +323,14 @@ bool Executor::FullHeadRow(const Session& session, std::uint64_t pass,
   // beside other sessions' passes, which may be recording a graph on the
   // execution stream: run beside it, one row at a time.
   const std::lock_guard lock(screen_row_mutex_);
-  if (!PlanarHeadRows(input, screen_row_, 1, beside_stream_, error_msg))
+  if (!ScreenedHeadRow(input, screen_row_, beside_stream_, error_msg))
     return false;
   const bool copied =
       Check(hipMemcpyAsync(logits.data(), screen_row_, logits.size_bytes(),
                            hipMemcpyDeviceToHost, beside_stream_),
             "full head row download", error_msg);
   const bool done =
-      Check(hipStreamSynchronize(beside_stream_), "full head row", error_msg);
+      Check(Synchronize(beside_stream_), "full head row", error_msg);
   return copied && done;
 }
 

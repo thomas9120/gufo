@@ -8,6 +8,7 @@
 #include <barrier>
 #include <cassert>
 #include <condition_variable>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -21,17 +22,26 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
 
+#include "src/platform/os/page_pin.hpp"
+#include "src/platform/os/pages.hpp"
 #include "src/runtime/cache/streaming.hpp"
+#include "src/runtime/hip/committed_backing.hpp"
 #include "src/runtime/hip/component_cache_resources.hpp"
 #include "src/runtime/hip/copy_engine.hpp"
+#include "src/runtime/mem/ledger.hpp"
 #include "tests/runtime/cache/fake_adapter.hpp"
 
 namespace {
 std::map<void*, std::size_t> registered;
+std::size_t hip_host_allocations{};
+// The device address of the next registration; its own address when null.
+void* next_device_address{};
+bool fail_device_address{};
 std::atomic<std::size_t> registered_bytes{};
 std::atomic<unsigned> native_creations{}, live_streams{}, live_events{};
 std::atomic<unsigned> system_release_events{}, stream_synchronizations{};
@@ -39,7 +49,7 @@ std::atomic<unsigned> event_waits{}, event_records{};
 int fail_native_creation{-1};
 bool fail_event_record{};
 std::atomic<bool> fail_copy_after_submission{}, fail_event_wait{};
-std::atomic<bool> fail_stream_wait{}, fail_event_query{};
+std::atomic<bool> fail_stream_wait{}, fail_event_query{}, fail_stream_query{};
 
 // HIP calls enqueue bounded work here. Waiting for an event advances only its
 // recorded prefix, so a whole-stream drain cannot masquerade as a lease fence.
@@ -563,6 +573,8 @@ bool ComponentDiagnosticCallbacks() {
           };
           assert(logged("event=backing_prepared ") == with_info);
           assert(logged("event=backing_grown ") == (with_info && grow));
+          // Without state pages, host pages are the normal case.
+          assert(!logged("event=backing_host_pages "));
           assert(warnings.empty() == !with_warn);
         }
   } catch (const std::bad_function_call&) {
@@ -571,6 +583,99 @@ bool ComponentDiagnosticCallbacks() {
   }
   assert(registered.empty() && registered_bytes == 0);
   return true;
+}
+
+// With RAM to spare, the cache still leaves the host reserve below the commit
+// limit, at load and while serving, and grows once commit frees (#2500).
+void ComponentCommitReserve() {
+  using namespace gufo;
+  const std::uint64_t reserve = mem::HostReserveBytes();
+  struct Case {
+    std::optional<std::uint64_t> available;
+    bool grows;
+  };
+  // The plan is one segment of four 4096-byte blocks.
+  constexpr std::uint64_t kSegment = 4 * 4096;
+  for (const auto [available, grows] : {
+           Case{std::nullopt, true},
+           Case{reserve + kSegment, true},
+           Case{reserve + kSegment - 1, false},
+           Case{reserve - 1, false},
+           Case{0, false},
+       }) {
+    cache::ResourceLedger ledger(
+        {kBudgetBytes, kBudgetBytes, kBudgetBytes, kBudgetBytes});
+    auto commit = available;
+    std::vector<std::string> warnings;
+    hip::ComponentCacheHooks hooks;
+    hooks.transfer_streams = 1;
+    hooks.host_ceiling = [] { return kBudgetBytes; };
+    hooks.available_commit = [&] { return commit; };
+    hooks.warn = [&](std::string_view message) {
+      warnings.emplace_back(message);
+    };
+    auto resources = hip::CreateHipComponentCacheResources(
+        std::make_unique<Adapter>(), ledger, std::move(hooks));
+    resources->commit_backing(kBudgetBytes);
+    assert((resources->committed_backing_bytes() != 0) == grows);
+    assert(warnings.empty() == grows);
+    const cache::PayloadRequest request{cache::testing::kRecurrent,
+                                        cache::ResourceCategory::kPrivateState,
+                                        0, 0, 32};
+    if (!grows) {
+      assert(std::string_view(resources->backing_load_limit()) ==
+             "commit_reserve");
+      assert(warnings.back().find("reason=commit_reserve") !=
+             std::string::npos);
+      commit = reserve + kSegment;
+    }
+    assert(resources->allocate(request).bytes.size() >= request.bytes);
+    assert(resources->backing_limit() == nullptr);
+  }
+  assert(registered.empty() && registered_bytes == 0);
+}
+
+// HIP takes ordinary memory at the device address of registered pages for
+// those pages, so the pool keeps the process out of that address while it is
+// registered, and uses hipHostMalloc memory when it cannot (#2679).
+void BackingDeviceAddress() {
+  using namespace gufo;
+  constexpr std::size_t kBlock = 64 << 10, kMetadata = 16 << 10;
+  constexpr std::size_t kPool = 2 * kBlock + kMetadata;
+  auto* const pages =
+      static_cast<std::byte*>(platform::CommitZeroedPages(64 * kBlock));
+  assert(pages);
+  // Where the runtime reserves device addresses itself, nothing is held.
+  const bool holds = !platform::HoldAddresses(pages, 64 * kBlock);
+  const auto check = [&](void* device, bool registers) {
+    cache::ResourceLedger ledger({kPool, kPool, 0, kPool});
+    next_device_address = device;
+    {
+      hip::CommittedBackingPool pool(ledger, {kPool, kBlock, kMetadata});
+      assert(pool.CommittedBytes() == 2 * kBlock);
+      assert(registered.size() == (registers ? 1 : 0));
+      assert(hip_host_allocations == (registers ? 0 : 1));
+      auto block = pool.TryAcquire(cache::ResourceCategory::kPrivateState);
+      assert(block);
+      std::ranges::fill(block->Bytes(), std::byte{7});
+      if (device)
+        assert(platform::HoldAddresses(device, kBlock) == !holds);
+    }
+    next_device_address = nullptr;
+    assert(registered.empty() && hip_host_allocations == 0);
+  };
+  check(nullptr, true);
+  fail_device_address = true;
+  check(nullptr, false);
+  fail_device_address = false;
+
+  // The process uses the address, then nothing does. The pool's own pages can
+  // take the start of the freed range, so use its middle.
+  void* const device = pages + 32 * kBlock;
+  check(device, !holds);
+  platform::ReleaseCommittedPages(pages, 64 * kBlock);
+  for (int i = 0; i < 2; ++i)
+    check(device, true);
 }
 
 void SharedTransferFences() {
@@ -782,7 +887,7 @@ void SharedTransferConcurrentDrain() {
 
 void SharedTransferFailures() {
   using namespace gufo;
-  for (unsigned failure = 0; failure < 5; ++failure) {
+  for (unsigned failure = 0; failure < 6; ++failure) {
     native_creations = 0;
     hip::TransferPool pool(4, 2);
     auto failing = pool.TryAcquire();
@@ -800,6 +905,8 @@ void SharedTransferFailures() {
     fail_event_wait = failure == 2;
     fail_stream_wait = failure == 3;
     fail_event_query = failure == 4;
+    // An asynchronous stream error, which only the query reports.
+    fail_stream_query = failure == 5;
     try {
       auto done = failing->Copy(destination.data(), source.data(), 4,
                                 hip::CopyDirection::kDeviceToHost, 4);
@@ -811,7 +918,7 @@ void SharedTransferFailures() {
     }
     fail_event_record = false;
     fail_copy_after_submission = fail_event_wait = false;
-    fail_stream_wait = fail_event_query = false;
+    fail_stream_wait = fail_event_query = fail_stream_query = false;
     assert(failed && destination == source && peer_copy == source);
     assert(peer_done.Wait() == cache::TransferResult::kFailed);
     failing.reset();
@@ -897,10 +1004,18 @@ void SharedBoundCompletionOwnership() {
 
 hipError_t hipHostMalloc(void** pointer, std::size_t bytes, unsigned) {
   *pointer = std::malloc(bytes);
+  hip_host_allocations += *pointer != nullptr;
   return *pointer ? hipSuccess : hipErrorOutOfMemory;
 }
 hipError_t hipHostFree(void* pointer) {
   std::free(pointer);
+  --hip_host_allocations;
+  return hipSuccess;
+}
+hipError_t hipHostGetDevicePointer(void** device, void* host, unsigned) {
+  if (fail_device_address)
+    return hipErrorInvalidValue;
+  *device = next_device_address ? next_device_address : host;
   return hipSuccess;
 }
 hipError_t hipHostRegister(void* pointer, std::size_t bytes, unsigned) {
@@ -947,6 +1062,8 @@ hipError_t hipStreamSynchronize(hipStream_t stream) {
   return fail_stream_wait.exchange(false) ? hipErrorOutOfMemory : hipSuccess;
 }
 hipError_t hipStreamQuery(hipStream_t stream) {
+  if (fail_stream_query.exchange(false))
+    return hipErrorOutOfMemory;
   auto& native = *static_cast<NativeStream*>(stream);
   const std::lock_guard lock(native.mutex);
   return native.completed == native.submitted ? hipSuccess : hipErrorNotReady;
@@ -1029,6 +1146,8 @@ int main() {
     std::fputs("omitted cache diagnostic callback was invoked\n", stderr);
     return 1;
   }
+  ComponentCommitReserve();
+  BackingDeviceAddress();
   SharedTransferFences();
   SharedCachedNativeCleanup();
   SharedTransferServingBound();

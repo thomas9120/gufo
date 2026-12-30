@@ -37,13 +37,13 @@
 #include "src/runtime/logging/trace.hpp"
 #include "src/runtime/mem/ledger.hpp"
 #include "src/serving/launch/serve_launch_context.hpp"
-#include "src/serving/text/inference_backend.hpp"
 #include "src/serving/text/launch/cpp/text_serve_launch.hpp"
 #include "tests/fixtures/gguf_builder.hpp"
 #include "tests/serving/api/http_server_test_helpers.hpp"
 #include "tests/serving/text/component_text_cache_test_support.hpp"
 #include "tests/support/http_server.hpp"
 #include "tests/support/serve_scenario.hpp"
+#include "tests/support/text/inference_backend.hpp"
 #if defined(GUFO_HAS_TP2)
 #include "src/ext/text_tp.hpp"
 #endif
@@ -369,9 +369,10 @@ void Launch(std::string_view name, const fs::path& base,
                << " backend=" << (context.services().backend != nullptr)
                << '\n';
     if (result == "serves") {
-      Defaults(*context.services().backend);
+      server::InferenceBackend backend(context.services().backend);
+      Defaults(backend);
       if (use)
-        use(*context.services().backend);
+        use(backend);
     }
     std::swap(transcript, after);
   }
@@ -577,8 +578,7 @@ void TpRefusals(const fs::path& base) {
       [](Config& c) { c.tp_token_file.clear(); },
       [](Config& c) { c.tp_transport = "usb"; },
       [](Config& c) { c.tp_rdma_port = 0; },
-      [](Config& c) { c.tp_gid_index = 256; },
-      [](Config& c) { c.lora.init_without_apply = true; }};
+      [](Config& c) { c.tp_gid_index = 256; }};
   for (std::size_t first = 0; first < faults.size(); ++first) {
     check("from fault " + std::to_string(first), [&](Config& c) {
       for (std::size_t i = first; i < faults.size(); ++i)

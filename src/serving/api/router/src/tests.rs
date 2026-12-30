@@ -5,13 +5,10 @@ use crate::app::{Api, Call, Entry, Methods, answer_call, route_of, routes};
 use crate::ffi::{
     GUFO_API_RUN_INVALID, GUFO_API_RUN_OK, GufoApiCacheEvents, GufoApiCancel,
     GufoApiDecisionRunner, GufoApiFloats, GufoApiHost, GufoApiInputs, GufoApiModelFn,
-    GufoApiModelRunner, GufoApiReport, GufoApiRequestLog, GufoApiSocketModels, GufoApiSpeechRunner,
-    GufoApiTextRunner, GufoApiTranscriptionRunner,
+    GufoApiModelRunner, GufoApiReport, GufoApiRequestLog,
 };
 use crate::host::{Host, Raised, bytes, view};
 use crate::reply::{Answer, Answered};
-use gufo_audio::clip::GufoTranscriptionRunner;
-use gufo_audio::speech::GufoSpeechRunner;
 use gufo_decision::GufoDecisionService;
 use gufo_embed::{Capability, GufoEmbedService, Prompts, Service};
 use gufo_embedding_request::GufoEmbeddingOptions;
@@ -21,8 +18,9 @@ use gufo_http_server::{
     gufo_http_server_port, gufo_http_server_run, gufo_http_server_stop,
 };
 use gufo_image_service::{
-    GufoImage, GufoImageAdapterInfo, GufoImageCancel, GufoImageHost, GufoImageLoraFn,
-    GufoImageMetrics, GufoImageModel, GufoImageOptions, GufoImagePixels, GufoImageService,
+    GufoImage, GufoImageAdapter, GufoImageAdapterInfo, GufoImageCancel, GufoImageHost,
+    GufoImageLoraFn, GufoImageMetrics, GufoImageModel, GufoImageOptions, GufoImagePixels,
+    GufoImageService,
 };
 use gufo_serve_host::{GufoServeBytes, GufoServeWriteFn, ServedNames};
 use http::header::CONTENT_TYPE;
@@ -162,9 +160,6 @@ extern "C" fn gate_record(context: *mut c_void, _: *const GufoApiRequestLog) {
     }
 }
 
-pub const NO_SPEECH: GufoApiSpeechRunner =
-    GufoApiSpeechRunner { service: std::ptr::null(), runner: GufoSpeechRunner::NONE };
-
 const NO_MODEL: GufoApiModelRunner = GufoApiModelRunner {
     service: std::ptr::null(),
     context: std::ptr::null_mut(),
@@ -198,8 +193,6 @@ pub fn table(context: *mut c_void) -> GufoApiHost {
         device_lost: Some(device_lost),
         ready: Some(ready),
         models: Some(models),
-        props: None,
-        slots: None,
         metrics: None,
         embeddings: NO_MODEL,
         rerank: NO_MODEL,
@@ -207,20 +200,21 @@ pub fn table(context: *mut c_void) -> GufoApiHost {
         decisions: GufoApiDecisionRunner {
             service: std::ptr::null(),
             context: std::ptr::null_mut(),
-            multimodal: false,
+            images: false,
+            audio: false,
             parse: None,
             free: None,
             model: None,
             decide: None,
+            max_batch: 0,
+            decide_batch: None,
         },
         media: std::ptr::null(),
         video: std::ptr::null(),
-        speech: NO_SPEECH,
-        transcription: GufoApiTranscriptionRunner {
-            service: std::ptr::null(),
-            runner: GufoTranscriptionRunner::NONE,
-        },
-        text: GufoApiTextRunner::NONE,
+        speech: std::ptr::null(),
+        transcription: std::ptr::null(),
+        text: std::ptr::null(),
+        image_budget_bytes: 0,
         trace_enabled: None,
         trace_request: None,
         trace_response: None,
@@ -229,14 +223,6 @@ pub fn table(context: *mut c_void) -> GufoApiHost {
         log: Some(log),
         log_request: Some(log_request),
         cache_events: NO_CACHE_EVENTS,
-        voice_page: false,
-        sockets: GufoApiSocketModels {
-            context: std::ptr::null_mut(),
-            converses: false,
-            open_transcriber: None,
-            open_conversation: None,
-            close: None,
-        },
     }
 }
 
@@ -660,17 +646,24 @@ fn the_services_say_what_they_serve() {
         table.embeddings.service = &raw const ready;
         table.rerank.service = &raw const rerank;
         table.decisions.service = &raw const decision;
-        table.decisions.multimodal = true;
+        (table.decisions.images, table.decisions.audio) = (true, true);
     };
     assert_eq!(facts(&every), ("e".into(), "e 0,alias 0,r 0,alias 0,d 7".into(), "gufo_embedding"));
     assert_eq!(
         facts(&|table| {
             every(table);
             table.embeddings.service = &raw const unready;
-            table.decisions.multimodal = false;
+            (table.decisions.images, table.decisions.audio) = (false, false);
         }),
         ("r".into(), "r 0,alias 0,d 1".into(), "gufo_embedding")
     );
+    for (images, audio, listed) in [(true, false, "d 3"), (false, true, "d 5")] {
+        let one = facts(&|table| {
+            table.decisions.service = &raw const decision;
+            (table.decisions.images, table.decisions.audio) = (images, audio);
+        });
+        assert_eq!(one.1, listed);
+    }
 }
 
 #[test]
@@ -974,8 +967,7 @@ unsafe extern "C" fn run_image(
 
 extern "C" fn no_adapter(
     _: *mut c_void,
-    _: GufoServeBytes,
-    _: GufoServeBytes,
+    _: *const GufoImageAdapter,
     _: *mut GufoImageAdapterInfo,
     _: GufoServeWriteFn,
     _: *mut c_void,
@@ -1073,7 +1065,7 @@ fn a_lost_device_comes_before_the_cancellation_of_an_image_request() {
         HeaderMap::from_iter([(CONTENT_TYPE, HeaderValue::from_static("application/json"))]);
     for (state, status, text) in [
         (lost as extern "C" fn(*mut c_void) -> bool, 503, "lost"),
-        (working, 500, "image request cancelled"),
+        (working, 499, "image request cancelled"),
     ] {
         let mut table = table(std::ptr::null_mut());
         let service = painter(state);

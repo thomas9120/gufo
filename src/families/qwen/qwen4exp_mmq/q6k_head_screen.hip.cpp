@@ -474,7 +474,8 @@ constexpr int kRescoreRows = 32;
 /// its logit reaches it too.
 template <int tokens>
 __global__ __launch_bounds__(32) void RescoreKernel(
-    const uint8_t* __restrict__ w, const block_q8_1* __restrict__ input,
+    const uint8_t* __restrict__ w, const void* __restrict__ sketch,
+    const block_q8_1* __restrict__ input,
     const float* __restrict__ bounds, ScreenScratch* __restrict__ scratch,
     const Selection* __restrict__ selections,
     const unsigned* __restrict__ mask_words, Entry* __restrict__ kept,
@@ -494,6 +495,13 @@ __global__ __launch_bounds__(32) void RescoreKernel(
   while (wave.pending != 0) {
     uint32_t inputs;
     const int r = wave.Next(&inputs);
+    if (sketch != nullptr) {
+      inputs = qwen4exp_sketch::SecondScreen(
+          qwen4exp_sketch::View(sketch, rows, q6p::kCols), bounds, scratch,
+          rows, q6p::kCols / 32, r, inputs, lane);
+      if (inputs == 0)
+        continue;
+    }
     const float v = ExactLogit<tokens>(w, x, r, lane, dots, prods);
     if (lane < tokens && (inputs >> lane & 1u) != 0)
       qwen4exp_screen::Keep(scratch, kept, lane, r, v);
@@ -515,14 +523,15 @@ template <int tokens>
 void LaunchScreen(const uint8_t* w, const void* sketch, const block_q8_1* x,
                   float* out, ScreenScratch* scratch, int rows,
                   const Selection* selections, const unsigned* masks,
-                  Entry* kept, hipStream_t stream) {
+                  Entry* kept, hipStream_t stream,
+                  qwen4exp_mmq_progress* progress) {
   constexpr int kWaveRows = tokens == 1 ? 8 : 4;
   constexpr int kBlockRows = kScreenWaves * kWaveRows;
   constexpr size_t kLds = tokens > 1 ? sizeof(ScreenStage<tokens>) : 0;
   if (sketch != nullptr)
     qwen4exp_sketch::LaunchScreen<tokens>(sketch, x, out, scratch, rows,
                                           q6p::kCols, selections, masks,
-                                          kInputBlocks, stream);
+                                          kInputBlocks, stream, progress);
   else
     ScreenKernel<tokens, kWaveRows>
       <<<(rows + kBlockRows - 1) / kBlockRows, 32 * kScreenWaves, kLds,
@@ -534,15 +543,20 @@ void LaunchScreen(const uint8_t* w, const void* sketch, const block_q8_1* x,
       scratch, selections, kept);
   RescoreKernel<tokens>
       <<<(rows + kRescoreRows - 1) / kRescoreRows, 32, 0, stream>>>(
-          w, x, out, scratch, selections, masks, kept, rows, kInputBlocks);
+          w, sketch, x, out, scratch, selections, masks, kept, rows,
+          kInputBlocks);
+}
+
+bool Supported(int M, int K) {
+  const auto& device = ggml_hip_info().devices[ggml_hip_get_device()];
+  return M >= 256 && M % q6p::kGroupRows == 0 && K == q6p::kCols &&
+         device.cc == GGML_HIP_CC_OFFSET_AMD + 0x1151 &&
+         device.warp_size == 32;
 }
 
 bool PlanarShape(const void* W, int M, int K) {
-  const auto& device = ggml_hip_info().devices[ggml_hip_get_device()];
-  return W != nullptr && M >= 256 && M % q6p::kGroupRows == 0 &&
-         K == q6p::kCols && reinterpret_cast<uintptr_t>(W) % 128 == 0 &&
-         device.cc == GGML_HIP_CC_OFFSET_AMD + 0x1151 &&
-         device.warp_size == 32;
+  return W != nullptr && reinterpret_cast<uintptr_t>(W) % 128 == 0 &&
+         Supported(M, K);
 }
 
 }  // namespace
@@ -550,6 +564,10 @@ bool PlanarShape(const void* W, int M, int K) {
 
 using qwen4exp_mmq::block_q8_1;
 namespace screen = qwen4exp_mmq::qwen4exp_screen;
+
+extern "C" int qwen4exp_mmq_q6_Kp_supported(int M, int K) {
+  return qwen4exp_mmq::Supported(M, K) ? 1 : 0;
+}
 
 extern "C" int qwen4exp_mmq_q6_Kp_convertible(const void* W, int M, int K) {
   return qwen4exp_mmq::PlanarShape(W, M, K) ? 1 : 0;
@@ -623,7 +641,7 @@ extern "C" int qwen4exp_mmq_q6_Kp_screen_head_preq(
     void* scratch, int M,
     int N, int K, const qwen4exp_mmq_screen_selection* selections,
     const unsigned* masks, qwen4exp_mmq_screen_entry* kept,
-    hipStream_t stream) {
+    hipStream_t stream, qwen4exp_mmq_progress* progress) {
   if (!qwen4exp_mmq::PlanarShape(W, M, K) || X_q8 == nullptr ||
       bounds == nullptr || scratch == nullptr || selections == nullptr ||
       masks == nullptr || kept == nullptr || N < 1 ||
@@ -636,7 +654,7 @@ extern "C" int qwen4exp_mmq_q6_Kp_screen_head_preq(
 #define GUFO_SCREEN_CASE(n)                                                    \
   case n:                                                                      \
     qwen4exp_mmq::LaunchScreen<n>(w, sketch, x, bounds, s, M, selections,      \
-                                  masks, kept, stream);                        \
+                                  masks, kept, stream, progress); \
     break;
     GUFO_SCREEN_CASE(1)
     GUFO_SCREEN_CASE(2)

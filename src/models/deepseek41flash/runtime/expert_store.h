@@ -28,12 +28,17 @@ uint64_t ds41_expert_available_memory();
  * DS41_EXPERT_HISTOGRAM_V1 text file, when that exists and parses, otherwise
  * from the built-in V4.1 ranking, then with the experts the ranking leaves
  * out. prefill_batch is the engine's batch size (0: the default): the
- * headroom fit_available leaves grows with it. */
+ * headroom fit_available leaves grows with it. On a TP2 pair `communicator`
+ * watches the waits for the routes (Policy::communicator). */
 ds41_expert_store* ds41_expert_store_create(
     const ds41_model* model, const ds41_weights* weights,
     uint64_t cache_limit_bytes = 0, uint32_t prefill_batch = 0,
-    const char* histogram_path = nullptr);
+    const char* histogram_path = nullptr,
+    gufo::distributed::TpCommunicator* communicator = nullptr);
 void ds41_expert_store_destroy(ds41_expert_store* store);
+/* Device memory such a store holds beside its cache. */
+uint64_t ds41_expert_store_stage_bytes(const ds41_model* model,
+                                       const ds41_weights* weights);
 
 /* Splits every expert read between the model's GGUF and a tails file built by
  * tools/models/deepseek41flash/pack_expert_tails.py, normally on a second
@@ -41,6 +46,10 @@ void ds41_expert_store_destroy(ds41_expert_store* store);
  * match this model's expert tensors byte for byte; false (with a message)
  * leaves reads unchanged. */
 bool ds41_expert_store_attach_tails(ds41_expert_store* store, const char* path);
+
+/* Whether decode batches' predictions read: once the cache's seed measured
+ * the drives' rate, which sizes their reads in flight. */
+bool ds41_expert_store_decode_prefetch(const ds41_expert_store* store);
 
 /* The underlying store, which serving sizes once the sessions exist
  * (gufo::ext::TextRunnerExpertCacheClaim). */
@@ -59,13 +68,20 @@ bool ds41_expert_store_fit_available(ds41_expert_store* store);
  * Engine evaluations are serialized, including joint verification. With
  * routes_ready, an event recorded on the null stream once the routes are
  * written, the routes are read without waiting for work queued after it;
- * that work must not touch the expert stage, slots or tables. */
+ * that work must not touch the expert stage, slots or tables. With `landing`,
+ * the routes are host memory that kernels fill (Store::Prepare). */
 bool ds41_expert_store_prepare(
     ds41_expert_store* store, uint32_t layer, const int32_t* routes,
     uint32_t n_tokens, const void** gate, const void** up, const void** down,
     bool (*overlap)(void*, const ds41_expert_overlap*) = nullptr,
     void* overlap_context = nullptr, hipEvent_t routes_ready = nullptr,
-    uint32_t route_width = 0);
+    uint32_t route_width = 0,
+    const gufo::expert_stream::LandingRoutes* landing = nullptr);
+
+/* The gate (0), up (1) or down (2) table the layer's last prepare returned, for
+ * reading its weights ahead (Store::LastTable), or null. */
+const void* const* ds41_expert_store_last_table(const ds41_expert_store* store,
+                                                uint32_t layer, uint32_t piece);
 
 /* Queue a background read of the given uncached experts of `layer` into the
  * stage set the layer's next prepare consumes, without displacing anything.
@@ -84,7 +100,7 @@ bool ds41_expert_store_prefetch(ds41_expert_store* store, uint32_t layer,
  * Returns false when the record was refused (best effort by design). */
 bool ds41_expert_store_predict(ds41_expert_store* store, uint32_t layer,
                                hipEvent_t done, const int32_t* ids,
-                               uint32_t count, bool wide);
+                               uint32_t count, bool wide, bool decode = false);
 
 /* Reopens the prediction window at `layer`, the next prepare's target, when
  * an evaluation starts somewhere other than after the last prepared layer

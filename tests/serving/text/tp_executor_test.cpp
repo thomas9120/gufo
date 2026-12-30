@@ -9,14 +9,19 @@ TEST_CASE("RunnerForwardsPromptsAndProbes") {
   const auto& runner = *direct.runner;
   Require(runner.RenderPrompt(ChatRequest{}) == "toy rendered prompt",
           "TP runner forwards rendered prompts");
-  std::string lora_refusal;
-  try {
-    (void)direct.runner->TextLora()->Register("adapter.gguf");
-  } catch (const std::invalid_argument& exception) {
-    lora_refusal = exception.what();
+  Require(direct.runner->TextLora() == nullptr,
+          "TP runner exposes no LoRA capability when the wrapped runner has "
+          "none");
+  {
+    auto adaptable = std::make_shared<ToyRunner>(ToyOptions{.lora = true});
+    Direct adapted(adaptable);
+    Require(adapted.runner->TextLora() != nullptr,
+            "TP runner forwards LoRA capability when the wrapped runner "
+            "supports it");
+    const auto reg = adapted.runner->TextLora()->Register("/a/adapter.gguf");
+    Require(reg.handle != nullptr && reg.fingerprint.size() == 64,
+            "TP runner forwards LoRA registration to wrapped runner");
   }
-  Require(lora_refusal.find("TP2") != std::string::npos,
-          "a LoRA refusal names TP2: " + lora_refusal);
   using Status = TextModelRunner::DeviceProbeStatus;
   for (const auto status : {Status::kUsable, Status::kPending, Status::kLost}) {
     toy->probe_status = status;
@@ -147,6 +152,51 @@ TEST_CASE("UnalignedPromptCapturesAlignedBoundary") {
       reused.worker_error.empty() && reused.result.cached_prompt_tokens == 4,
       "a longer prompt reuses the aligned boundary: " + reused.worker_error);
   pair.RequireSameCalls("aligned reuse");
+}
+
+// A checkpoint captured inside a pass holds what a pass ending there leaves,
+// on both ranks: the same position is kept, a branch from it restores and
+// answers alike, and only the number of passes differs. A cancellation during
+// the pass keeps it, too.
+TEST_CASE("InPassCheckpointRestoresBothRanks") {
+  const std::vector<TextRunnerToken> whole{4, 5, 6, 7, 8, 9, 10, 11, 12, 13};
+  constexpr std::size_t kStable = 5;
+  auto branch = whole;
+  branch[kStable] = 21;
+  std::vector<std::vector<TextRunnerToken>> outputs[2];
+  std::size_t passes[2]{};
+  for (const bool in_pass : {false, true}) {
+    ToyOptions options{.cache = true, .prefill_chunk = 64, .in_pass = in_pass};
+    Pair pair(options, options);
+    const auto first = pair.Run(whole, 6, {}, {}, {}, true, kStable);
+    Require(first.worker_error.empty(), "in pass: " + first.worker_error);
+    passes[in_pass] = pair.rank0().prefill_calls();
+    Require(Count(pair.rank1().Log(), "keep 5") == (in_pass ? 1U : 0U),
+            "rank 1 keeps rank 0's boundary");
+    const auto fork = pair.Run(branch, 6, {}, {}, {}, true, kStable);
+    Require(fork.worker_error.empty() &&
+                fork.result.cached_prompt_tokens == kStable,
+            "a branch restores the boundary: " + fork.worker_error);
+    outputs[in_pass] = {first.result.tokens, fork.result.tokens};
+    pair.RequireSameCalls("in-pass checkpoint");
+  }
+  Require(outputs[0] == outputs[1], "in-pass checkpoints keep outputs");
+  Require(passes[1] + 1 == passes[0], "the boundary ends no pass");
+
+  std::atomic<bool> cancelled{false};
+  ToyOptions options{.cache = true, .prefill_chunk = 64, .in_pass = true};
+  auto cancelling = options;
+  cancelling.prefill_hook = [&] { cancelled = true; };
+  Pair pair(cancelling, options);
+  const auto stopped = pair.Run(
+      whole, 6, {}, {}, [&] { return cancelled.load(); }, true, kStable);
+  Require(stopped.worker_error.empty(), "cancelled: " + stopped.worker_error);
+  const auto fork = pair.Run(branch, 6, {}, {}, {}, true, kStable);
+  Require(fork.worker_error.empty() &&
+              fork.result.cached_prompt_tokens == kStable &&
+              fork.result.tokens == outputs[0][1],
+          "a checkpoint of a cancelled pass restores: " + fork.worker_error);
+  pair.RequireSameCalls("cancelled in-pass checkpoint");
 }
 
 // A capture that fails on either rank only skips the checkpoint, as on one

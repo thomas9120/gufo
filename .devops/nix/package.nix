@@ -31,7 +31,7 @@
   # only for revisions that predate it (the CI timing baseline).
   xrt ? null,
   # The IRON toolchain (.devops/nix/iron): compiles the in-tree NPU designs
-  # (src/platform/npu/kernels, src/families/qwen/npu/kernels) into share/gufo/npu.
+  # (src/{platform,families/*,models/*}/npu/kernels) into share/gufo/npu.
   # Null builds without them.
   iron ? null,
   # The Loom runtime (.devops/nix/hrx/loom-runtime.nix) of the loom extension,
@@ -41,6 +41,9 @@
   releaseVersion ? null,
   extensionsFromLock ? false,
   extensions ? [ ],
+  # Compare scratch memory with tools/ci/kernel-resources.json. The limits hold
+  # for the pinned ROCm: turn it off when building with another one.
+  kernelResourceCheck ? true,
   # Devlab correctness binary: the gpu-test configuration (BUILD_TESTING=ON),
   # which keeps the serving, memory and cache assertions and the checked Rust
   # profile that the production configuration compiles out.
@@ -77,6 +80,8 @@ let
         sourceRoot + "/src/core/png_decode/Cargo.lock";
   };
   cargoSetup = cargo.setup;
+  # An older revision, as above, has no shell completions.
+  hasCompletions = builtins.pathExists (sourceRoot + "/src/cli/src/completions.rs");
   # The CI timing baseline builds an older revision with this definition;
   # before the Rust audio decoder, EmbeddingGemma 2 linked libsndfile and soxr.
   hasRustAudio = builtins.pathExists (sourceRoot + "/src/formats/audio_decode/Cargo.toml");
@@ -89,7 +94,9 @@ let
   hasRustPng = builtins.pathExists (sourceRoot + "/src/formats/png/Cargo.toml");
   # Before the Rust HTTP client fetched image URLs, models and the registry,
   # every build linked libcurl.
-  hasRustHttp = builtins.pathExists (sourceRoot + "/src/formats/image/image_fetch.hpp");
+  hasRustHttp =
+    builtins.pathExists (sourceRoot + "/src/formats/media_url/Cargo.toml")
+    || builtins.pathExists (sourceRoot + "/src/formats/image/image_fetch.hpp");
   # A store path has no Git metadata. A flake input or fetcher result still
   # names its commit (`dirtyRev` ends in "-dirty") or at least the hash of its
   # tree; a plain path names nothing.
@@ -117,13 +124,25 @@ let
   hasExtensionSdk = builtins.pathExists (sourceRoot + "/cmake/GufoExtensionSdk.cmake");
   # Revisions before compressed, DWARF-free device code have no check for it.
   hasDeviceCodeCheck = builtins.pathExists (sourceRoot + "/tools/ci/check-device-code.py");
+  # Older revisions build with this definition too, but nothing kept their
+  # scratch allowances up to date. Kernels of added extensions are not in the
+  # list, so a package with such extensions is not checked.
+  hasKernelResourceCheck =
+    kernelResourceCheck
+    && extensions == [ ]
+    && builtins.elem "gfx1151" gpuTargets
+    && lib.hasInfix "kernel-resources.json" (builtins.readFile (sourceRoot + "/.devops/nix/package.nix"));
   hasReleaseBuildCheck = builtins.pathExists (sourceRoot + "/tools/ci/check-release-build.py");
   # The check and the bundle reader it imports; the production source has no tools.
   deviceCodeCheck = lib.cleanSourceWith {
     src = sourceRoot + "/tools/ci";
     name = "device-code-check";
     filter = path: _type:
-      builtins.elem (baseNameOf path) [ "check-device-code.py" "check-kernel-resources.py" ];
+      builtins.elem (baseNameOf path) [
+        "check-device-code.py"
+        "check-kernel-resources.py"
+        "kernel-resources.json"
+      ];
   };
   # The NPU designs build as a derivation of their own from this sourceRoot
   # (the CI timing baseline overrides it), so the package build does not
@@ -339,9 +358,18 @@ stdenv.mkDerivation ({
     test ! -e $out/bin/gufo-kernel-bench
     test -f $out/share/licenses/gufo/LICENSE
     test -f $out/share/licenses/gufo/third-party/LICENSE.ds4
+  '' + lib.optionalString hasCompletions ''
+    test -s $out/share/bash-completion/completions/gufo
+    test -s $out/share/zsh/site-functions/_gufo
+    test -s $out/share/fish/vendor_completions.d/gufo.fish
   '' + lib.optionalString (!checked && hasDeviceCodeCheck) ''
     # Shipped GPU code: compressed offload bundles, no DWARF.
     python3 ${deviceCodeCheck}/check-device-code.py $out \
+      --bundler ${rocmPackages.llvm.clang}/bin/clang-offload-bundler
+  '' + lib.optionalString (!checked && hasKernelResourceCheck) ''
+    # Shipped GPU code: no kernel uses more scratch memory than it is allowed.
+    python3 ${deviceCodeCheck}/check-kernel-resources.py $out/bin/.gufo-wrapped \
+      --baseline ${deviceCodeCheck}/kernel-resources.json \
       --bundler ${rocmPackages.llvm.clang}/bin/clang-offload-bundler
   '' + lib.optionalString (releaseVersion != null && !checked && hasReleaseBuildCheck) ''
     # Shipped programs: no assertions or debug checks.
@@ -415,6 +443,9 @@ stdenv.mkDerivation ({
     targets=(gufo)
     if ninja -t targets all | grep -q '^gufo_npu_xrt:'; then
       targets+=(gufo_npu_xrt)
+    fi
+    if ninja -t targets all | grep -q '^gufo_completions:'; then
+      targets+=(gufo_completions)
     fi
   '') + lib.optionalString (ctestLabels != [ ]) ''
     tests=$(python3 ../tools/ci/ctest_bundle.py targets --build . \

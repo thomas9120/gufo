@@ -18,6 +18,7 @@ class Store;
 namespace gufo::hip {
 class DeviceLoraModel;
 struct DeviceLoraPlan;
+struct LoadCount;
 }  // namespace gufo::hip
 
 struct ds41_tokens {
@@ -62,14 +63,18 @@ struct ds41_engine_options {
    * streams. */
   uint64_t expert_cache_bytes;
   /* Runs the engine as rank tp->rank() of a TP2 pair: it loads that rank's
-   * rows of the split weights (ds41_tp_split), streams its routed expert
-   * rows through the store, and every evaluation exchanges split outputs
-   * with the peer, which must run the same evaluations in the same order.
-   * Null runs the whole model on this GPU. */
+   * rows of the split weights (ds41_tp_split), streams its rows of the
+   * routed experts when they do not fit, and exchanges split outputs with
+   * the peer, which must run the same evaluations in the same order. Null
+   * runs the whole model on this GPU. */
   std::shared_ptr<gufo::distributed::TpCommunicator> tp;
   /* Sessions the caller will create (0: one). Their state counts against the
    * batch scratch on a GPU heap smaller than host memory. */
   uint32_t sessions = 0;
+  /* Their context, and what the caller will upload beside the engine: only for
+   * the announced memory need. 0: none is announced. */
+  uint32_t context = 0;
+  uint64_t beside_bytes = 0;
 };
 
 /* What the batch scratch leaves of a GPU heap smaller than host memory: the
@@ -369,6 +374,11 @@ typedef void (*ds41_decoder_layer_fn)(void* ctx, uint32_t layer,
                                       const float* hidden,
                                       const int32_t* experts);
 ds41_decoder* ds41_decoder_create(ds41_engine* engine, uint32_t context);
+/* Adds what the first decoder of `context` tokens would allocate to `count`,
+ * without a device: the scratch all decoders share to its buffers, a session's
+ * own to its state. `streams`: the engine will stream its experts. */
+bool ds41_decoder_count(ds41_engine* engine, uint32_t context, bool streams,
+                        gufo::hip::LoadCount& count);
 void ds41_decoder_destroy(ds41_decoder* decoder);
 uint32_t ds41_decoder_batch_capacity(const ds41_decoder* decoder);
 /* Rows of the next batch of a prompt whose `n` remaining tokens are at the
@@ -431,8 +441,7 @@ int ds41_decoder_eval_prompt(ds41_decoder* decoder, const int* tokens,
 #define DS41_DECODER_MAX_CAPTURES 8u
 /* Whether the decoder's prompts take them, as a pass split at a capture
  * decodes its experts' weights again (and reads the uncached ones again): its
- * engine runs on one GPU and replays the decoder layers over a prompt's last
- * rows only. */
+ * engine replays the decoder layers over a prompt's last rows only. */
 bool ds41_decoder_in_pass_captures(const ds41_decoder* decoder);
 int ds41_decoder_set_captures(ds41_decoder* decoder, const uint32_t* positions,
                               uint32_t n);
@@ -450,6 +459,16 @@ int ds41_decoder_set_lookahead(ds41_decoder* decoder, const int* tokens,
  * the token's embedding. */
 void ds41_decoder_set_images(ds41_decoder* decoder,
                              const ds41_image_span* images, size_t n_images);
+/* Brings the first weights of the decoder's next evaluation, of a few tokens,
+ * into the last level cache behind the matvecs launched so far
+ * (ds41_v41_read_on). False when the launch failed. */
+bool ds41_decoder_read_ahead(ds41_decoder* decoder);
+struct ds41_v41_read_on_list;
+/* The weights that matvecs on the same stream read after each evaluation of a
+ * few tokens and before the next one, whose first weights
+ * ds41_decoder_read_ahead then brings: the evaluation reads these ahead. */
+void ds41_decoder_follow(ds41_decoder* decoder,
+                         const ds41_v41_read_on_list* next);
 /* Rows a speculative batch may hold. With `argmax`, the evaluations also
  * leave each row's ds41_sample_argmax there, computed on the device, or with
  * `draws` too (and no host logits) each row's selection (ds41_v41_draws):
@@ -481,6 +500,9 @@ int ds41_decoder_eval_joint(ds41_decoder* const* decoders,
 /* Keeps the first `keep` (1 to n) tokens of the pending speculative batch,
  * leaving the state of an evaluation of exactly those tokens. */
 int ds41_decoder_commit(ds41_decoder* decoder, uint32_t keep);
+/* Whether the last evaluation selected its tokens without computing their
+ * logits; reading a row computes them. */
+bool ds41_decoder_selected_only(const ds41_decoder* decoder);
 
 /* Request LoRA. A layer's adapted projections; site = layer *
  * DS41_N_LORA_SITES + one of these. The output-LoRA names elsewhere
@@ -552,6 +574,9 @@ void ds41_session_set_write_hook(ds41_session* session,
 ds41_decoder* ds41_session_decoder(ds41_session* session);
 /* Whether the session holds evaluated state (false after a failed step). */
 bool ds41_session_valid(const ds41_session* session);
+/* Whether the frontier has logits to select from. The last step of a TP2 pair
+ * leaves none when it selected its token without them. */
+bool ds41_session_has_logits(const ds41_session* session);
 /* The evaluated tokens and the frontier logits (vocabulary floats). */
 const int* ds41_session_tokens(const ds41_session* session);
 float* ds41_session_logits(ds41_session* session);

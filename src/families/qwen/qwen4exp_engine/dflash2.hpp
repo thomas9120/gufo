@@ -38,6 +38,10 @@ namespace gufo::hip {
 class WeightUpload;
 }
 
+namespace gufo::hip {
+class CountingSink;
+}  // namespace gufo::hip
+
 namespace gufo::models::qwen4exp {
 
 class Dflash2 {
@@ -75,7 +79,14 @@ public:
     /// `output` becomes a planar head (qwen4exp_mmq_{q8_0p,q6_Kp}_convert)
     /// once Open returns: the drafter rescores its rows in that layout.
     bool output_planar = false;
+    /// UseHeadSketch will follow: a count has its scratch instead of the
+    /// rounded head.
+    bool head_sketch = false;
   };
+  /// Shortlists with the sketch of the target head (qwen4exp_mmq.h, all its
+  /// rows) from now on, and frees the drafter's own rounded copy of it. Null:
+  /// keeps that copy.
+  void UseHeadSketch(const void* sketch);
   /// Rows of a session's draft vocabulary table.
   static constexpr std::size_t kTableRows = 1024;
 
@@ -178,10 +189,12 @@ public:
   Dflash2& operator=(const Dflash2&) = delete;
 
   /// Opens and uploads the drafter; `target` must outlive it. `path`: a
-  /// DFlash2 GGUF (Q4_K and Q6_K matrices).
-  [[nodiscard]] static std::unique_ptr<Dflash2> Open(const std::string& path,
-                                                     const Target& target,
-                                                     std::string* error);
+  /// DFlash2 GGUF (Q4_K and Q6_K matrices). With `counter`, the weights and
+  /// scratch are only requested from it: such a drafter has its shape, needs no
+  /// rows of the target and must not be run.
+  [[nodiscard]] static std::unique_ptr<Dflash2> Open(
+      const std::string& path, const Target& target, std::string* error,
+      ::gufo::hip::CountingSink* counter = nullptr);
 
   /// The target layers the features are taken at (Executor option): the
   /// GGUF's dflash.target_layers, llama.cpp's convention (the layers whose
@@ -206,6 +219,9 @@ public:
   [[nodiscard]] std::size_t WeightBytes() const noexcept {
     return weight_bytes_;
   }
+  /// Device bytes held, and pinned host bytes, without the sessions' States.
+  [[nodiscard]] std::size_t HeldBytes() const noexcept;
+  [[nodiscard]] std::size_t HostBytes() const noexcept;
   /// Device bytes of one session's State.
   [[nodiscard]] std::size_t StateBytes() const noexcept;
   [[nodiscard]] bool NewState(State* st, std::string* error) const;

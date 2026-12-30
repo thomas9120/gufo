@@ -13,6 +13,7 @@
 #include <system_error>
 #include <vector>
 
+#include "src/ext/process_gtt.hpp"
 #include "src/platform/os/os_info.hpp"
 #include "src/runtime/mem/ledger.hpp"
 
@@ -125,8 +126,14 @@ std::uint64_t CgroupAvailableBytes(const std::filesystem::path& root,
                   ReadCgroupMemory(root, membership_text).available);
 }
 
-std::optional<DrmClientGtt> DrmFdinfoGtt(std::string_view fdinfo) {
-  bool amdgpu = false;
+namespace {
+
+std::optional<DrmClientGtt> DrmFdinfo(std::string_view fdinfo,
+                                      std::string_view driver,
+                                      std::string_view total_key,
+                                      std::string_view twice_key = {}) {
+  bool wanted = false;
+  std::uint64_t twice = 0;
   std::optional<std::uint64_t> gtt;
   std::string pdev, client_id;
   for (const auto record : fdinfo | std::views::split('\n')) {
@@ -136,28 +143,46 @@ std::optional<DrmClientGtt> DrmFdinfoGtt(std::string_view fdinfo) {
     if (!(fields >> key >> value))
       continue;
     if (key == "drm-driver:") {
-      amdgpu = value == "amdgpu";
+      wanted = value.starts_with(driver);
     } else if (key == "drm-pdev:") {
       pdev = value;
     } else if (key == "drm-client-id:") {
       client_id = value;
-    } else if (key == "drm-total-gtt:") {
+    } else if (key == total_key || key == twice_key) {
       std::uint64_t amount = 0;
       std::istringstream number(value);
       if (!(number >> amount))
         continue;
       fields >> unit;
       const int shift = unit == "KiB" ? 10 : unit == "MiB" ? 20 : 0;
-      gtt = amount > (std::numeric_limits<std::uint64_t>::max() >> shift)
-                ? std::numeric_limits<std::uint64_t>::max()
-                : amount << shift;
+      const std::uint64_t bytes =
+          amount > (std::numeric_limits<std::uint64_t>::max() >> shift)
+              ? std::numeric_limits<std::uint64_t>::max()
+              : amount << shift;
+      if (key == total_key)
+        gtt = bytes;
+      else
+        twice = bytes;
     }
   }
-  if (!amdgpu || !gtt)
+  if (!wanted || !gtt)
     return std::nullopt;
   return DrmClientGtt{
       .client = client_id.empty() ? std::string() : pdev + "/" + client_id,
-      .bytes = *gtt};
+      .bytes = *gtt > twice ? *gtt - twice : 0};
+}
+
+}  // namespace
+
+std::optional<DrmClientGtt> DrmFdinfoGtt(std::string_view fdinfo) {
+  return DrmFdinfo(fdinfo, "amdgpu", "drm-total-gtt:");
+}
+
+std::optional<DrmClientGtt> DrmFdinfoNpu(std::string_view fdinfo) {
+  // The total has the heap for instruction streams and also what is allocated
+  // in it.
+  return DrmFdinfo(fdinfo, "amdxdna",
+                   "drm-total-memory:", "amdxdna_accel_driver-heap-alloc:");
 }
 
 std::optional<bool> GttChargedToCgroup(const GttChargeReading& baseline,
@@ -355,10 +380,10 @@ std::optional<GttFigures> ReadGttFigures() {
                     ReadNumber(*device / "mem_info_vram_total").value_or(0)};
 }
 
-// GTT held by this process's amdgpu DRM clients, KFD allocations included.
 // Duplicated descriptors share a client and count once, as the DRM usage
 // stats contract asks.
-std::uint64_t ReadProcessGttBytes() {
+std::uint64_t ProcessBytes(
+    std::optional<DrmClientGtt> (*read)(std::string_view fdinfo)) {
   std::uint64_t total = 0;
   std::vector<std::string> clients;
   std::error_code ec;
@@ -367,7 +392,7 @@ std::uint64_t ReadProcessGttBytes() {
     std::ifstream file(entry.path());
     std::ostringstream text;
     text << file.rdbuf();
-    const auto gtt = DrmFdinfoGtt(text.view());
+    const auto gtt = read(text.view());
     if (!gtt)
       continue;
     if (!gtt->client.empty()) {
@@ -381,6 +406,18 @@ std::uint64_t ReadProcessGttBytes() {
   }
   return total;
 }
+
+}  // namespace
+
+std::uint64_t ReadProcessGttBytes() {
+  return ProcessBytes(DrmFdinfoGtt);
+}
+
+std::uint64_t ReadProcessNpuBytes() {
+  return ProcessBytes(DrmFdinfoNpu);
+}
+
+namespace {
 
 // Whether this kernel charges the process's GTT to its memory cgroup, from
 // the growth since the first reading. Readings are taken only when GTT use

@@ -1,9 +1,11 @@
 #pragma once
 #include "common.hpp"
 #include "moe_route.hpp"
+#include "qwen4exp_mmq.h"
 
 constexpr int MMVQ_MAX_BATCH_SIZE = 8;
-constexpr int MMVQ_MAX_ROUTED_BATCH = 64;
+// Q4_K/Q5_K verification: 16 sessions of up to 8 rows each.
+constexpr int MMVQ_MAX_ROUTED_BATCH = 128;
 // Rows of one grouped Q8_0 gate/up launch (mul_mat_vec_moe_gated).
 constexpr int MMVQ_MAX_Q8_0_GATED_BATCH = 16;
 
@@ -21,7 +23,8 @@ constexpr __host__ __device__ int mmvq_moe_max_batch(ggml_type type) {
 void mul_mat_vec_q8_dispatch(const void* weights, const void* gate,
                             const block_q8_1* input, float* output,
                             int k, int rows, int tokens, int input_stride,
-                            hipStream_t stream);
+                            hipStream_t stream,
+                            qwen4exp_mmq_progress* progress = nullptr);
 // mul_mat_vec_q8_dispatch's ungated matrix-shape routes over a planar Q8_0
 // head (q8_planar.hpp): the same logits bit for bit.
 void mul_mat_vec_q8p_dispatch(const void* weights, const block_q8_1* input,
@@ -30,25 +33,29 @@ void mul_mat_vec_q8p_dispatch(const void* weights, const block_q8_1* input,
 // Q4_K dense rows for 1..8 tokens (the MTP draft head).
 // The Q4_K draft head through its two-bit sketch: sketch logits for every
 // row, then mul_mat_vec_q4k_dense<1>'s logit for each row within `margin`
-// of the largest sketch logit. counters: two zeroed words, zero again after.
+// of the largest sketch logit. max_word and exited: zeroed words, zero again
+// after, but `keep_max` leaves the largest logit for a launch over more rows
+// of the same head, which then measures `margin` from the larger of the two.
 // Rows mul_mat_vec_q4k_sketch_rows_dispatch takes per launch; its counters
 // hold 2 + this many words.
 constexpr int kMmvqSketchMaxRows = 8;
 
 // mul_mat_vec_q4k_sketch_dispatch for 1..kMmvqSketchMaxRows rows: each row's logits equal its one-row launch's. counters[2 + t] holds row t's
-// largest sketch logit during the launch, counters[1] the exit count.
+// largest sketch logit during the launch, and after it for the rows t set in
+// keep_max; counters[1] the exit count.
 void mul_mat_vec_q4k_sketch_rows_dispatch(
     const void* codes, const void* scales, const float* row_scales,
     const void* weights, const block_q8_1* input, float* output,
     uint32_t* counters, int k, int rows, int tokens, int input_stride,
-    int output_stride, float margin, hipStream_t stream);
+    int output_stride, float margin, hipStream_t stream, uint32_t keep_max);
 
 void mul_mat_vec_q4k_sketch_dispatch(const void* codes, const void* scales,
                                      const float* row_scales,
                                      const void* weights,
                                      const block_q8_1* input, float* output,
-                                     uint32_t* counters, int k, int rows,
-                                     float margin, hipStream_t stream);
+                                     uint32_t* max_word, uint32_t* exited,
+                                     int k, int rows, float margin,
+                                     bool keep_max, hipStream_t stream);
 
 void mul_mat_vec_q4k_dense_dispatch(const void* weights,
                                     const block_q8_1* input, float* output,
@@ -79,7 +86,8 @@ void mul_mat_vec_moe_dispatch(const void* weights, ggml_type type,
                              const block_q8_1* input, const int32_t* ids, float* output,
                              int k, int rows, int tokens, int experts_used,
                              int input_stride, hipStream_t stream,
-                             const int32_t* dst_slots = nullptr);
+                             const int32_t* dst_slots = nullptr,
+                             qwen4exp_mmq_progress* progress = nullptr);
 // Scratch ints mul_mat_vec_moe_gated needs for 2..MMVQ_MAX_BATCH_SIZE tokens:
 // a group per slot and two anchor lists.
 constexpr int mmvq_moe_group_ints(int tokens, int experts_used) {
@@ -104,7 +112,49 @@ void mul_mat_vec_moe_gated(const void* gate, const void* up, ggml_type type,
                            int32_t* groups, float* output, int k, int rows,
                            int tokens, int experts_used, int input_stride,
                            hipStream_t stream, MoeDownQ8 down_q8 = {},
-                           bool groups_ready = false);
+                           bool groups_ready = false,
+                           qwen4exp_mmq_progress* progress = nullptr);
+
+bool is_gfx1151_wave32();
+
+// mul_mat_vec_q8_dispatch without a gate, bit for bit, with waves that stay for
+// the whole launch (gfx1151). False, with nothing launched, for a shape or
+// width it is no faster at. `progress` counts the rows claimed.
+bool mul_mat_vec_q8_stay_dispatch(const void* weights, const block_q8_1* input,
+                                  float* output, int columns, int rows,
+                                  int stride, int tokens, hipStream_t stream,
+                                  qwen4exp_mmq_progress* progress);
+
+// The routed experts of each of one to eight token rows in one launch
+// (gfx1151): mul_mat_vec_moe_gated's SwiGLU rows and mul_mat_vec_moe_dispatch's
+// down rows by slot, bit for bit. moe_fused_covers: for the shapes and formats
+// of Qwen4-35B-A3B's and Flash-Next's experts. y holds the quantized down
+// input, rows / 32 blocks per slot; the kMoeFusedState zeroed bytes of counters
+// are left zero again.
+constexpr int kMoeFusedState = 512;
+// shared_*: one token's Q8_0 shared expert the same way, mul_mat_vec_q8's gated
+// rows and its down rows bit for bit. Neither may run beside the other: each
+// needs all of its blocks to run at once.
+bool shared_fused_covers(int ff, int hidden);
+void mul_mat_vec_shared_fused_dispatch(const void* gate, const void* up,
+                                       const void* down,
+                                       const block_q8_1* input, float* gate_out,
+                                       float* down_out, block_q8_1* y,
+                                       uint32_t* counters, int ff, int hidden,
+                                       hipStream_t stream);
+bool moe_fused_covers(int gate_type, int down_type, int rows, int hidden,
+                      int experts_used, int tokens);
+void mul_mat_vec_moe_fused_dispatch(int gate_type, int down_type,
+                                   const void* gate, const void* up,
+                                   const void* down, const block_q8_1* input,
+                                   const int32_t* ids, float* gate_out,
+                                   float* down_out, block_q8_1* y,
+                                   uint32_t* counters, int rows, int hidden,
+                                   int experts_used, int tokens,
+                                   hipStream_t stream);
+// The word of `counters` that counts the bytes of weights the launch has
+// taken, up to those of experts_used different experts per token.
+const uint32_t* moe_fused_taken(const uint32_t* counters);
 
 // Rows over MMVQ_MAX_BATCH_SIZE: experts shared by 2..8 rows read their
 // weights once; experts a single row uses take one wave32 per four rows. Both

@@ -7,6 +7,7 @@
 
 #include <hip/hip_runtime.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -20,6 +21,7 @@ namespace {
 
 using gufo::distributed::GatherBlock;
 using gufo::distributed::GatherBlockBytes;
+using gufo::distributed::GatherRegionBytes;
 using gufo::distributed::TpCommunicator;
 
 #define CHECK_HIP(call)                                                   \
@@ -111,21 +113,25 @@ struct Case {
   std::size_t rows, cols0, cols1, element;
 };
 
-// A rank's packed region (its blocks at their offsets, sized for the wider
-// rank as StagePartial reads it) and the full matrix each block gathers to.
+// Each rank's packed region (sized for the wider rank, as both send) and the
+// full matrix each block gathers to.
 struct Region {
   std::vector<std::uint8_t> own[2];
   std::vector<std::vector<std::uint8_t>> expected;
-  std::vector<std::size_t> offset;
   std::size_t bytes{0};
 };
 
 Region MakeRegion(const std::vector<Case>& cases) {
   Region region;
+  std::vector<GatherBlock> blocks;
   for (const Case& c : cases) {
-    region.offset.push_back(region.bytes);
-    region.bytes += GatherBlockBytes(c.rows, c.cols0, c.cols1, c.element);
+    blocks.push_back({.rows = c.rows,
+                      .cols0 = c.cols0,
+                      .cols1 = c.cols1,
+                      .element_bytes = c.element});
   }
+  region.bytes = GatherRegionBytes(blocks);
+  std::size_t offset[2] = {};
   for (auto& own : region.own) {
     own.assign(region.bytes, 0);
   }
@@ -141,12 +147,13 @@ Region MakeRegion(const std::vector<Case>& cases) {
           for (std::size_t b = 0; b < c.element; ++b) {
             const std::uint8_t v =
                 Byte(static_cast<int>(i), row, first + column, b);
-            region.own[rank][region.offset[i] +
-                             (row * width + column) * c.element + b] = v;
+            region.own[rank][offset[rank] + (row * width + column) * c.element +
+                             b] = v;
             expected[(row * full + first + column) * c.element + b] = v;
           }
         }
       }
+      offset[rank] += GatherBlockBytes(c.rows, width, c.element);
     }
     region.expected.push_back(std::move(expected));
   }
@@ -194,8 +201,7 @@ int QueueGatherCase(Loopback* shared, const std::vector<Case>& cases) {
       const std::uint32_t rank = step == 0 ? 1 - checked : checked;
       std::vector<GatherBlock> blocks;
       for (std::size_t i = 0; i < cases.size(); ++i) {
-        blocks.push_back({.offset = region.offset[i],
-                          .out = out[rank][i],
+        blocks.push_back({.out = out[rank][i],
                           .rows = cases[i].rows,
                           .cols0 = cases[i].cols0,
                           .cols1 = cases[i].cols1,
@@ -245,8 +251,7 @@ int StartedPairCase(Loopback* shared, const Case (&cases)[2]) {
   }
   for (std::uint32_t rank = 0; rank < 2; ++rank) {
     for (int g = 0; g < 2; ++g) {
-      const GatherBlock block{.offset = 0,
-                              .out = out[rank][g],
+      const GatherBlock block{.out = out[rank][g],
                               .rows = cases[g].rows,
                               .cols0 = cases[g].cols0,
                               .cols1 = cases[g].cols1,
@@ -279,6 +284,118 @@ int StartedPairCase(Loopback* shared, const Case (&cases)[2]) {
   return 0;
 }
 
+// Each rank has its columns of all rows and keeps the first `split` of them
+// (rank 0) or the rest: it ends up with every column of the rows it keeps.
+int CrossGatherCase(Loopback* shared, std::size_t rows, std::size_t split,
+                    std::size_t cols0, std::size_t cols1, std::size_t element,
+                    std::size_t gap = 0) {
+  LoopbackRank ranks[2] = {LoopbackRank(shared, 0), LoopbackRank(shared, 1)};
+  const Region region = MakeRegion({{rows, cols0, cols1, element}});
+  const std::size_t kept[2] = {split, rows - split};
+  const std::size_t line = (cols0 + cols1) * element;
+  const std::size_t apart = line + gap * element;
+  void* own[2] = {};
+  void* out[2] = {};
+  gufo::distributed::StartedCross started[2];
+  const auto block = [&](std::uint32_t rank, std::uint32_t keeper) {
+    return static_cast<const char*>(own[rank]) +
+           (keeper == 0 ? 0 : split) * (rank == 0 ? cols0 : cols1) * element;
+  };
+  for (std::uint32_t rank = 0; rank < 2; ++rank) {
+    CHECK_HIP(hipMalloc(&own[rank], region.bytes));
+    CHECK_HIP(hipMemcpy(own[rank], region.own[rank].data(), region.bytes,
+                        hipMemcpyHostToDevice));
+    CHECK_HIP(hipMalloc(&out[rank], kept[rank] * apart));
+    CHECK_HIP(hipMemset(out[rank], 0x5A, kept[rank] * apart));
+    std::string error;
+    if (!gufo::distributed::StartCross(
+            ranks[rank], block(rank, 1 - rank),
+            {.out = out[rank],
+             .rows = {kept[1], kept[0]},
+             .cols = {cols0, cols1},
+             .element_bytes = element,
+             .out_stride = gap ? apart / element : 0},
+            nullptr, &started[rank], &error)) {
+      std::fprintf(stderr, "StartCross: %s\n", error.c_str());
+      return 1;
+    }
+  }
+  CHECK_HIP(hipDeviceSynchronize());
+  for (std::uint32_t rank = 0; rank < 2; ++rank) {
+    gufo::distributed::FinishCross(started[rank], block(rank, rank), nullptr);
+  }
+  CHECK_HIP(hipDeviceSynchronize());
+  for (std::uint32_t rank = 0; rank < 2; ++rank) {
+    // What lies between the rows stays as it was.
+    std::vector<std::uint8_t> want(kept[rank] * apart, 0x5A);
+    for (std::size_t row = 0; row < kept[rank]; ++row) {
+      std::copy_n(region.expected[0].begin() +
+                      static_cast<std::ptrdiff_t>(
+                          ((rank == 0 ? 0 : split) + row) * line),
+                  line,
+                  want.begin() + static_cast<std::ptrdiff_t>(row * apart));
+    }
+    if (Check("StartCross", rank, out[rank], want) != 0) {
+      return 1;
+    }
+    CHECK_HIP(hipFree(own[rank]));
+    CHECK_HIP(hipFree(out[rank]));
+  }
+  return 0;
+}
+
+// Rows of three arrays computed by one rank each: both ranks end up with
+// every row.
+int StartedRowsCase(Loopback* shared, std::size_t rows, std::size_t split) {
+  constexpr std::size_t kArrays = 3;
+  constexpr std::size_t kRowBytes[kArrays] = {2560, 2048, 16};
+  LoopbackRank ranks[2] = {LoopbackRank(shared, 0), LoopbackRank(shared, 1)};
+  std::vector<std::uint8_t> expected[kArrays];
+  gufo::distributed::RowArray arrays[2][kArrays];
+  gufo::distributed::StartedRows started[2];
+  for (std::size_t a = 0; a < kArrays; ++a) {
+    expected[a].resize(rows * kRowBytes[a]);
+    for (std::size_t i = 0; i < expected[a].size(); ++i) {
+      expected[a][i] =
+          Byte(static_cast<int>(a), i / kRowBytes[a], i % kRowBytes[a], 0);
+    }
+    for (std::size_t rank = 0; rank < 2; ++rank) {
+      const std::size_t first = (rank == 0 ? 0 : split) * kRowBytes[a];
+      const std::size_t bytes =
+          (rank == 0 ? split : rows - split) * kRowBytes[a];
+      std::vector<std::uint8_t> own(expected[a].size(), 0xA5);
+      std::copy_n(expected[a].begin() + static_cast<std::ptrdiff_t>(first),
+                  bytes, own.begin() + static_cast<std::ptrdiff_t>(first));
+      void* p = nullptr;
+      CHECK_HIP(hipMalloc(&p, own.size()));
+      CHECK_HIP(hipMemcpy(p, own.data(), own.size(), hipMemcpyHostToDevice));
+      arrays[rank][a] = {.rows = p, .row_bytes = kRowBytes[a]};
+    }
+  }
+  for (std::uint32_t rank = 0; rank < 2; ++rank) {
+    std::string error;
+    if (!gufo::distributed::StartRows(ranks[rank], arrays[rank], rows, split,
+                                      nullptr, &started[rank], &error)) {
+      std::fprintf(stderr, "StartRows: %s\n", error.c_str());
+      return 1;
+    }
+  }
+  CHECK_HIP(hipDeviceSynchronize());
+  for (const auto& exchange : started) {
+    gufo::distributed::FinishRows(exchange, nullptr);
+  }
+  CHECK_HIP(hipDeviceSynchronize());
+  for (std::uint32_t rank = 0; rank < 2; ++rank) {
+    for (std::size_t a = 0; a < kArrays; ++a) {
+      if (Check("StartRows", rank, arrays[rank][a].rows, expected[a]) != 0) {
+        return 1;
+      }
+      CHECK_HIP(hipFree(arrays[rank][a].rows));
+    }
+  }
+  return 0;
+}
+
 int Run() {
   Loopback shared;
   for (std::uint32_t rank = 0; rank < 2; ++rank) {
@@ -305,13 +422,34 @@ int Run() {
   // widths (each rank's block stays a whole number of floats).
   if (QueueGatherCase(&shared, {{1, 1280, 1024, 4}, {6, 1152, 1152, 2}}) != 0 ||
       QueueGatherCase(&shared, {{3, 6, 4, 2}, {2, 333, 7, 4}, {2, 1, 3, 2}}) !=
-          0) {
+          0 ||
+      // One launch per exchange: decode's F32 blocks, split unevenly, a block
+      // one rank sends alone, and rows that take several workgroups; then one
+      // past the size of a single launch.
+      QueueGatherCase(&shared, {{1, 2176, 128, 4}, {6, 768, 1536, 4}}) != 0 ||
+      QueueGatherCase(&shared, {{1, 2560, 2560, 4}}) != 0 ||
+      QueueGatherCase(&shared, {{2, 6144, 0, 4}}) != 0 ||
+      QueueGatherCase(&shared, {{3, 0, 333, 4}, {5, 7, 1, 4}}) != 0 ||
+      QueueGatherCase(&shared, {{6, 4096, 4096, 4}, {6, 2560, 2560, 4}}) != 0 ||
+      QueueGatherCase(&shared, {{1, 64768, 64512, 4}}) != 0 ||
+      QueueGatherCase(&shared, {{2, 70000, 70000, 4}}) != 0) {
     return 1;
   }
   // A prefill pass's halves in flight together: attention output rows of
   // FP16 o_a, then F32 output rows.
   const Case pair[2] = {{64, 4096, 4096, 2}, {48, 2560, 2560, 4}};
   if (StartedPairCase(&shared, pair) != 0) {
+    return 1;
+  }
+  if (CrossGatherCase(&shared, 64, 32, 2560, 2560, 4) != 0 ||
+      CrossGatherCase(&shared, 57, 40, 1024, 2048, 2) != 0 ||
+      CrossGatherCase(&shared, 57, 40, 4096, 4096, 2, 64) != 0) {
+    return 1;
+  }
+  // Even and uneven shares, and one rank without rows.
+  if (StartedRowsCase(&shared, 256, 128) != 0 ||
+      StartedRowsCase(&shared, 77, 50) != 0 ||
+      StartedRowsCase(&shared, 9, 9) != 0) {
     return 1;
   }
   std::uint32_t timed_out = 0;
@@ -327,8 +465,7 @@ int Run() {
 }  // namespace
 
 int main() {
-  if (GatherBlockBytes(3, 6, 4, 2) != 48 ||
-      GatherBlockBytes(1, 1280, 1024, 4) != 5120) {
+  if (GatherBlockBytes(3, 6, 2) != 48 || GatherBlockBytes(1, 1280, 4) != 5120) {
     std::fprintf(stderr, "GatherBlockBytes rounding differs\n");
     return 1;
   }
